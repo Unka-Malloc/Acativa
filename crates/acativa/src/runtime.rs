@@ -14,6 +14,7 @@ pub mod driver;
 pub mod evolution;
 pub mod node;
 pub mod ports;
+pub mod protocol;
 pub mod service;
 
 pub use adapter::{

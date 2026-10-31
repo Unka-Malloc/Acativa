@@ -25,6 +25,7 @@ mod controlled;
 #[cfg(test)]
 mod dispatch_composition;
 mod queue;
+mod receipts;
 pub mod routing;
 #[allow(clippy::module_inception)]
 mod store;
@@ -40,7 +41,7 @@ pub use control::{ControlOperation, ControlScope, ControlledStore};
 pub use controlled::DurableControlledStore;
 pub use queue::{DurableQueue, DurableQueueLease, DurableQueueStats, QueueReplay, QueueStoreError};
 pub use store::validate_published_core_layout;
-pub use store::{StoreDialect, StrategyStore};
+pub use store::{StoreDialect, StrategyStore, schema_sql};
 pub use subscriptions::DurableSubscriptionStore;
 
 /// Definition, binding, projection, and error vocabulary the store and the

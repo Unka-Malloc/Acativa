@@ -84,6 +84,7 @@ impl Drop for ScratchDir {
 pub struct StrategyStore {
     db_path: PathBuf,
     dialect: StoreDialect,
+    open_flags: rusqlite::OpenFlags,
     /// Held only for its `Drop`: the private scratch directory of an
     /// in-memory store is removed when the last handle goes away.
     #[allow(dead_code)]
@@ -113,6 +114,7 @@ impl StrategyStore {
         let store = Self {
             db_path,
             dialect: dialect.clone(),
+            open_flags: rusqlite::OpenFlags::default(),
             scratch_dir: None,
             transition_intents: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         };
@@ -125,6 +127,29 @@ impl StrategyStore {
         })?;
         file_security::harden_private_path(&store.db_path)?;
         Ok(store)
+    }
+
+    pub fn open_existing_database(path: &Path, dialect: &StoreDialect) -> Result<Self> {
+        let metadata = fs::symlink_metadata(path)?;
+        ensure!(
+            metadata.is_file() && !metadata.file_type().is_symlink(),
+            "unsupported_state_shape"
+        );
+        preflight_existing_store(path)?;
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut reference = Connection::open_in_memory()?;
+        initialize_schema(&mut reference)?;
+        for table in sqlite_contract::tables(&reference)? {
+            sqlite_contract::validate_table(&connection, &reference, &table, None)?;
+        }
+        Ok(Self {
+            db_path: path.to_owned(),
+            dialect: dialect.clone(),
+            scratch_dir: None,
+            transition_intents: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            open_flags: rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        })
     }
 
     /// An in-memory store under this crate's generic dialect, for tests and
@@ -145,6 +170,7 @@ impl StrategyStore {
         let store = Self {
             db_path: root.join(DATABASE_FILE),
             dialect: dialect.clone(),
+            open_flags: rusqlite::OpenFlags::default(),
             transition_intents: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             scratch_dir: Some(std::sync::Arc::new(ScratchDir { path: root })),
         };
@@ -208,7 +234,7 @@ impl StrategyStore {
     where
         E: From<anyhow::Error>,
     {
-        let mut connection = Connection::open(&self.db_path)
+        let mut connection = Connection::open_with_flags(&self.db_path, self.open_flags)
             .map_err(|_| E::from(anyhow!("strategy_database_open_failed")))?;
         configure_connection(&connection).map_err(E::from)?;
         operation(&mut connection)
@@ -973,6 +999,43 @@ impl StrategyStore {
         }
     }
 
+    pub fn apply_owned_event_with_receipt(
+        &self,
+        run_id: &str,
+        claimant: &str,
+        event: ReducerEvent,
+        receipt: Value,
+    ) -> Result<RunSnapshot> {
+        let committed =
+            self.apply_event_inner_with_receipt(run_id, event, Some(claimant), Some(receipt))?;
+        match committed {
+            Some((_, after)) => Ok(after),
+            None => self.run(run_id),
+        }
+    }
+
+    pub fn command_receipt(
+        &self,
+        run_id: &str,
+        command_id: &str,
+        attempt_token: &str,
+    ) -> Result<Option<Value>> {
+        self.with_connection(|connection| {
+            super::receipts::lookup(connection, run_id, command_id, attempt_token)
+        })
+    }
+
+    pub fn next_claim_expiry(&self, run_id: &str) -> Result<Option<i64>> {
+        self.with_connection(|connection| {
+            Ok(connection.query_row(
+                "SELECT MIN(lease_until) FROM strategy_commands
+                 WHERE run_id=?1 AND status IN ('claimed', 'running') AND lease_until IS NOT NULL",
+                params![run_id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     pub(crate) fn apply_event_with_commit(
         &self,
         run_id: &str,
@@ -987,6 +1050,20 @@ impl StrategyStore {
         event: ReducerEvent,
         claimant: Option<&str>,
     ) -> Result<Option<(super::CommittedTransition, RunSnapshot)>> {
+        self.apply_event_inner_with_receipt(run_id, event, claimant, None)
+    }
+
+    fn apply_event_inner_with_receipt(
+        &self,
+        run_id: &str,
+        event: ReducerEvent,
+        claimant: Option<&str>,
+        receipt: Option<Value>,
+    ) -> Result<Option<(super::CommittedTransition, RunSnapshot)>> {
+        let receipt_identity = receipt
+            .as_ref()
+            .map(|_| super::receipts::event_identity(&event))
+            .transpose()?;
         if let Some(claimant) = claimant {
             validate_opaque_id(claimant, "strategy_claimant_invalid")?;
         }
@@ -998,6 +1075,23 @@ impl StrategyStore {
             let workflow = workflow_for_revision(&transaction, &previous.definition_digest)?;
             let compiled = compile_workflow(workflow, &self.dialect.workflow_schema)?;
             let output = reduce(&compiled, &previous, event.clone())?;
+            if let Some((command_id, attempt_token)) = receipt_identity.as_ref() {
+                let command = output
+                    .snapshot
+                    .commands
+                    .get(command_id)
+                    .ok_or_else(|| anyhow!("strategy_receipt_event_invalid"))?;
+                ensure!(
+                    command.attempt_token == *attempt_token
+                        && !matches!(
+                            command.status,
+                            CommandStatus::Pending
+                                | CommandStatus::Claimed
+                                | CommandStatus::Running
+                        ),
+                    "strategy_receipt_event_invalid"
+                );
+            }
             if output.applied {
                 let now = now_ms();
                 persist_event_and_commands(
@@ -1019,6 +1113,18 @@ impl StrategyStore {
                         i64::from(run_is_terminal(output.snapshot.status)),
                         now
                     ],
+                )?;
+            }
+            if let (Some((command_id, attempt_token)), Some(receipt)) =
+                (receipt_identity.as_ref(), receipt.as_ref())
+            {
+                super::receipts::persist(
+                    &transaction,
+                    run_id,
+                    command_id,
+                    attempt_token,
+                    receipt,
+                    output.applied,
                 )?;
             }
             transaction.commit()?;
@@ -1245,9 +1351,11 @@ impl StrategyStore {
     /// no abandoned-host path: an unexpired claim stays held by its recorded
     /// owner, so process exit is neither lease revocation nor authority to
     /// repeat an external effect. Only the persisted lease clock resolves a
-    /// claim, and only in one of two ways: a claim whose effect never started is
-    /// retried against the same attempt identity, while a claim whose effect was
-    /// already in flight stays in doubt and is never blindly repeated.
+    /// claim, and only in one of two ways: a claim whose effect never started
+    /// becomes claimable again with the same command and attempt number. A fresh
+    /// token fences the stale claimant without charging another effect attempt,
+    /// while a claim whose effect was already in flight stays in doubt and is
+    /// never blindly repeated.
     pub fn recover_next_expired_command(&self, run_id: &str) -> Result<bool> {
         self.with_connection(|connection| {
             let transaction =
@@ -1567,12 +1675,46 @@ impl StrategyStore {
     }
 }
 
+pub fn schema_sql() -> Result<String> {
+    let mut reference = Connection::open_in_memory()?;
+    initialize_schema(&mut reference)?;
+    let mut sql = String::new();
+    let mut statement = reference.prepare(
+        "SELECT sql FROM sqlite_schema
+         WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+         ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 WHEN 'view' THEN 2 ELSE 3 END, name",
+    )?;
+    for ddl in statement.query_map([], |row| row.get::<_, String>(0))? {
+        sql.push_str(&ddl?);
+        sql.push_str(";\n");
+    }
+    for table in [
+        "strategy_meta",
+        "workflow_store_meta",
+        "workflow_queue_meta",
+    ] {
+        let mut statement = reference.prepare(&format!(
+            "SELECT quote(key), quote(value) FROM {table} ORDER BY key"
+        ))?;
+        for row in statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (key, value) = row?;
+            sql.push_str(&format!(
+                "INSERT INTO {table}(key,value) VALUES ({key},{value});\n"
+            ));
+        }
+    }
+    Ok(sql)
+}
+
 fn initialize_schema(connection: &mut Connection) -> Result<()> {
     initialize_schema_through(connection)?;
     super::queue::initialize_schema(connection)?;
     super::subscriptions::initialize_schema(connection)?;
     super::commit::initialize_schema(connection)?;
     super::controlled::initialize_schema(connection)?;
+    super::receipts::initialize_schema(connection)?;
     Ok(())
 }
 
@@ -1682,6 +1824,7 @@ fn validate_current_schema(connection: &mut Connection) -> Result<()> {
     super::subscriptions::initialize_schema(connection)?;
     super::commit::initialize_schema(connection)?;
     super::controlled::initialize_schema(connection)?;
+    super::receipts::initialize_schema(connection)?;
     Ok(())
 }
 
@@ -1737,6 +1880,7 @@ pub fn validate_published_core_layout(
     super::subscriptions::initialize_schema(&reference)?;
     super::commit::initialize_schema(&reference)?;
     super::controlled::initialize_schema(&reference)?;
+    super::receipts::initialize_schema(&reference)?;
     let existing = sqlite_contract::tables(connection)?;
     for table in sqlite_contract::tables(&reference)? {
         if !existing.contains(&table) && !required.contains(&table) {
@@ -2035,13 +2179,14 @@ fn persist_event_and_commands(
             && before.commands.get(&command.id) != Some(command)
     }) {
         transaction.execute(
-            "UPDATE strategy_commands SET status=?2, command_json=?3, updated_at=?4
-             WHERE command_id=?1",
+            "UPDATE strategy_commands SET status=?2, command_json=?3, updated_at=?4,
+             attempt_token=?5 WHERE command_id=?1",
             params![
                 command.id,
                 enum_wire(command.status)?,
                 serde_json::to_string(command)?,
                 now,
+                command.attempt_token,
             ],
         )?;
     }
@@ -2552,14 +2697,22 @@ mod tests {
                 .is_err()
         );
         let recovered = store.run(&run.run_id).unwrap();
+        assert_eq!(recovered.commands.len(), 1);
         assert_eq!(
             recovered.commands[&claimed.id].status,
-            CommandStatus::Cancelled
+            CommandStatus::Pending
         );
+        assert_eq!(recovered.commands[&claimed.id].attempt, claimed.attempt);
+        let reclaimed = store
+            .claim_next_command(&run.run_id, "new-claimant", now_ms() + 60_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reclaimed.id, claimed.id);
+        assert_eq!(reclaimed.attempt, claimed.attempt);
         assert!(
-            recovered.commands.values().any(|command| {
-                command.attempt == 2 && command.status == CommandStatus::Pending
-            })
+            store
+                .renew_command_lease(&claimed.id, "claimant", now_ms() + 60_000)
+                .is_err()
         );
     }
 

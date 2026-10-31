@@ -2221,9 +2221,34 @@ impl Machine<'_> {
                 "strategy_callback_stale"
             );
         }
+        if current.status == CommandStatus::Claimed
+            && class == FailureClass::Transient
+            && code == "lease_expired_before_start"
+        {
+            let token = format!(
+                "attempt:{}",
+                sha256_hex(
+                    format!(
+                        "{}\0claim\0{}",
+                        current.attempt_token, self.snapshot.sequence
+                    )
+                    .as_bytes()
+                )
+            );
+            let command = self.snapshot.commands.get_mut(command_id).unwrap();
+            command.attempt_token = token;
+            command.output_digest = None;
+            command.failure_class = None;
+            command.failure_code = None;
+            self.set_command_status(command_id, CommandStatus::Pending);
+            return Ok(());
+        }
         if matches!(
             current.status,
-            CommandStatus::Failed | CommandStatus::Retryable | CommandStatus::Cancelled
+            CommandStatus::Failed
+                | CommandStatus::Retryable
+                | CommandStatus::Cancelled
+                | CommandStatus::InDoubt
         ) && current.failure_class == Some(class)
             && current.failure_code.as_deref() == Some(code)
         {
@@ -2471,6 +2496,15 @@ impl Machine<'_> {
     }
 
     fn cancel_acknowledged(&mut self, command_id: &str, attempt_token: &str) -> Result<()> {
+        if let Some(command) = self.snapshot.commands.get(command_id)
+            && command.attempt_token == attempt_token
+            && command.status == CommandStatus::Cancelled
+            && command.failure_class.is_none()
+            && command.failure_code.is_none()
+        {
+            self.applied = false;
+            return Ok(());
+        }
         self.transition_command(
             command_id,
             attempt_token,
@@ -2500,6 +2534,15 @@ impl Machine<'_> {
     }
 
     fn cancel_unknown(&mut self, command_id: &str, attempt_token: &str) -> Result<()> {
+        if let Some(command) = self.snapshot.commands.get(command_id)
+            && command.attempt_token == attempt_token
+            && command.status == CommandStatus::InDoubt
+            && command.failure_class.is_none()
+            && command.failure_code.is_none()
+        {
+            self.applied = false;
+            return Ok(());
+        }
         self.transition_command(
             command_id,
             attempt_token,

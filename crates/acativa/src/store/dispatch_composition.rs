@@ -131,9 +131,17 @@ struct Fixture {
 
 impl Fixture {
     fn open(revision: &'static str, idempotency_key: &str) -> Self {
+        Self::open_workflow(revision, idempotency_key, workflow())
+    }
+
+    fn open_workflow(
+        revision: &'static str,
+        idempotency_key: &str,
+        definition: WorkflowDefinition,
+    ) -> Self {
         let store = StrategyStore::open_in_memory().expect("an in-memory strategy store");
         store
-            .register_definition(revision, revision, &workflow(), 1, 1)
+            .register_definition(revision, revision, &definition, 1, 1)
             .expect("the definition registers");
         store
             .update_binding(revision, "worker", "agent:test", "", "", None)
@@ -596,4 +604,165 @@ fn a_stop_refuses_new_dispatch_and_leaves_the_in_flight_attempt_unresolved() {
     assert_eq!(after.status, StrategyRunStatus::CancelRequested);
     assert!(after.commands[&claimed.id].output_digest.is_none());
     assert!(after.commands[&claimed.id].failure_code.is_none());
+}
+
+#[test]
+fn expired_unstarted_claims_do_not_spend_effect_attempts() {
+    let mut definition = workflow();
+    definition.limits.max_attempts = 1;
+    definition
+        .states
+        .iter_mut()
+        .find(|state| state.id == "work")
+        .unwrap()
+        .retry
+        .max_attempts = 1;
+    let fixture = Fixture::open_workflow(REVISION_GRANT, "unstarted-recovery", definition);
+    let mut claimed = fixture.claim("first-owner");
+    let original_id = claimed.id.clone();
+    let original_attempt = claimed.attempt;
+    let original_count = fixture.snapshot().commands.len();
+    let original_lineage = fixture.snapshot().attempt_lineage.clone();
+
+    for _ in 0..3 {
+        fixture.expire_lease(&claimed.id);
+        assert!(
+            fixture
+                .store
+                .recover_next_expired_command(&fixture.run_id)
+                .expect("the recovery transaction commits"),
+            "an expired claim is recovered"
+        );
+        let recovered = fixture.snapshot();
+        assert_eq!(recovered.commands.len(), original_count);
+        let command = &recovered.commands[&original_id];
+        assert_eq!(command.status, CommandStatus::Pending);
+        assert_eq!(command.attempt, original_attempt);
+        assert_ne!(command.attempt_token, claimed.attempt_token);
+        assert_eq!(recovered.attempt_lineage, original_lineage);
+        assert!(!matches!(
+            recovered.status,
+            StrategyRunStatus::Failed | StrategyRunStatus::CancelInDoubt
+        ));
+        let fresh = fixture.claim("second-owner");
+        assert_eq!(fresh.id, original_id);
+        assert_eq!(fresh.attempt, original_attempt);
+        assert!(
+            fixture
+                .store
+                .apply_owned_event(
+                    &fixture.run_id,
+                    "second-owner",
+                    ReducerEvent::CommandStarted {
+                        command_id: original_id.clone(),
+                        attempt_token: claimed.attempt_token.clone(),
+                    },
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("strategy_callback_stale"),
+            "a stale token cannot start the reclaimed attempt even for the new owner"
+        );
+        claimed = fresh;
+    }
+
+    fixture
+        .store
+        .apply_owned_event(
+            &fixture.run_id,
+            "second-owner",
+            ReducerEvent::CommandStarted {
+                command_id: claimed.id.clone(),
+                attempt_token: claimed.attempt_token.clone(),
+            },
+        )
+        .expect("the fresh claim starts");
+    fixture
+        .store
+        .authorize_effect(
+            &fixture.run_id,
+            &claimed.id,
+            &claimed.attempt_token,
+            &fixture.authorization_digest,
+            "second-owner",
+            now_ms() + 600_000,
+        )
+        .expect("the reclaimed attempt receives the effect permit");
+    let settled = fixture
+        .store
+        .apply_owned_event(
+            &fixture.run_id,
+            "second-owner",
+            ReducerEvent::CommandSucceeded {
+                command_id: claimed.id.clone(),
+                attempt_token: claimed.attempt_token.clone(),
+                output: json!({"result": "synthetic-completed"}),
+            },
+        )
+        .expect("the recorded owner settles its attempt");
+    assert_eq!(
+        settled.commands[&claimed.id].status,
+        CommandStatus::Succeeded
+    );
+    assert_eq!(settled.status, StrategyRunStatus::Completed);
+
+    let repeated = fixture
+        .store
+        .apply_owned_event(
+            &fixture.run_id,
+            "second-owner",
+            ReducerEvent::CommandSucceeded {
+                command_id: claimed.id.clone(),
+                attempt_token: claimed.attempt_token.clone(),
+                output: json!({"result": "synthetic-completed"}),
+            },
+        )
+        .expect("a repeated outcome is idempotent");
+    assert_eq!(repeated, settled);
+}
+
+#[test]
+fn released_claim_event_keeps_persisted_tokens_consistent() {
+    let fixture = Fixture::open(REVISION_GRANT, "released-claim");
+    let claimed = fixture.claim("first-owner");
+    fixture.expire_lease(&claimed.id);
+    fixture
+        .store
+        .apply_owned_event(
+            &fixture.run_id,
+            "first-owner",
+            ReducerEvent::CommandFailed {
+                command_id: claimed.id.clone(),
+                attempt_token: claimed.attempt_token.clone(),
+                class: FailureClass::Transient,
+                code: "lease_expired_before_start".into(),
+            },
+        )
+        .expect("the expired claim releases back to pending");
+    let fresh = fixture.claim("second-owner");
+    assert_eq!(fresh.id, claimed.id);
+    assert_eq!(fresh.attempt, claimed.attempt);
+    assert_ne!(fresh.attempt_token, claimed.attempt_token);
+    fixture
+        .store
+        .apply_owned_event(
+            &fixture.run_id,
+            "second-owner",
+            ReducerEvent::CommandStarted {
+                command_id: fresh.id.clone(),
+                attempt_token: fresh.attempt_token.clone(),
+            },
+        )
+        .expect("the reclaimed attempt starts under its fresh token");
+    fixture
+        .store
+        .authorize_effect(
+            &fixture.run_id,
+            &fresh.id,
+            &fresh.attempt_token,
+            &fixture.authorization_digest,
+            "second-owner",
+            now_ms() + 600_000,
+        )
+        .expect("the fresh token receives the effect permit");
 }

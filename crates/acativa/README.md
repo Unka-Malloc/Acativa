@@ -1,5 +1,7 @@
 # acativa
 
+Updated: 2026-10-31
+
 Multi-Agent Collaboration Strategy Compiler — a generic runtime, state
 machine and durable strategy store for centralized and decentralized
 multi-agent collaboration.
@@ -20,7 +22,7 @@ persisted vocabulary and effect implementations at every admission boundary.
   queues, subscriptions, commit decoration and dispatch composition over
   SQLite.
 - `runtime` — capability adapters, node facades, the continuous node driver,
-  host effect ports and evolution seams.
+  host effect ports, evolution seams and the private stdio protocol.
 - `util` — host-agnostic support: private-path hardening, atomic writes,
   bounded archive extraction, SQLite schema-contract comparison and display
   naming.
@@ -33,6 +35,18 @@ A host names the workflow schema it accepts with `SchemaId` and hands it to
 semantics and lowering capability identities — so a retained plan is always
 verified against the exact identity it was lowered under, and an old run is
 either re-admitted or handed off, never silently re-lowered.
+
+## Private process integration
+
+The `acativa` binary exposes `schema` and `serve` commands. `serve` requires an
+explicit existing database and host schema identities; it never migrates a
+database or executes an effect. The parent dispatches effects and submits
+their outcomes with opaque durable receipts.
+
+See the [documentation index](https://github.com/Unka-Malloc/Acativa/blob/main/docs/README.md) and
+[runtime API reference](https://github.com/Unka-Malloc/Acativa/blob/main/docs/runtime-service.md) for the wire contract,
+database ownership and restart behavior. In the repository, run
+`cargo run -p acativa --bin acativa -- --help`.
 
 ## License
 

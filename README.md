@@ -1,5 +1,7 @@
 # Acativa
 
+Updated: 2026-10-31
+
 **Acativa — Multi-Agent Collaboration Strategy Compiler.** A generic Rust
 runtime that compiles multi-agent collaboration strategies into immutable plans
 and executes them as durable state machines. It covers both centralized and
@@ -27,6 +29,9 @@ port traits the engine defines.
   adapters and the `ports` contract surface a host implements: actor turns,
   wake notification, cancellation and recheck. The engine never talks to an
   agent, model or transport directly — effects flow through host-owned ports.
+- **Private runtime process** (`acativa` CLI) — NDJSON access to an explicitly
+  supplied, already-migrated SQLite database. The process persists state and
+  receipts; the parent host dispatches effects.
 - **Safe primitives** (`acativa::util`) — append-locked files, atomic
   replacement, path hardening, safe ZIP archive extraction and SQLite
   contract helpers, usable by hosts building their own persistence or
@@ -60,6 +65,10 @@ The host then opens a `store` instance under its own schema identity, admits
 runs against the compiled plan, and drives `runtime::service` with port
 implementations that reach its own agents, models and transports.
 
+For process integration, start with the [documentation index](docs/README.md)
+and its private runtime API reference. Run
+`cargo run -p acativa --bin acativa -- --help` for CLI usage.
+
 ## Repository layout
 
 ```text
@@ -67,7 +76,7 @@ crates/acativa/src/
 ├── workflow/   IR, syntax, diagnostics, analysis, compile, dispatch, machine
 ├── store/      admission, commit, conformance, control, queue, routing,
 │               subscriptions, durable store
-├── runtime/    adapters, drivers, node execution, port contracts, recheck
+├── runtime/    adapters, drivers, node execution, ports, recheck, private protocol
 └── util/       file security, safe archives, SQLite contracts, model naming
 ```
 
