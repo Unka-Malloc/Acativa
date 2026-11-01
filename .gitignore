@@ -97,5 +97,3 @@ tests/replay-corpus/
 # entrypoints remain local-only.
 AGENT.md
 CLAUDE.md
-__pycache__/
-*.pyc
