@@ -2221,28 +2221,6 @@ impl Machine<'_> {
                 "strategy_callback_stale"
             );
         }
-        if current.status == CommandStatus::Claimed
-            && class == FailureClass::Transient
-            && code == "lease_expired_before_start"
-        {
-            let token = format!(
-                "attempt:{}",
-                sha256_hex(
-                    format!(
-                        "{}\0claim\0{}",
-                        current.attempt_token, self.snapshot.sequence
-                    )
-                    .as_bytes()
-                )
-            );
-            let command = self.snapshot.commands.get_mut(command_id).unwrap();
-            command.attempt_token = token;
-            command.output_digest = None;
-            command.failure_class = None;
-            command.failure_code = None;
-            self.set_command_status(command_id, CommandStatus::Pending);
-            return Ok(());
-        }
         if matches!(
             current.status,
             CommandStatus::Failed
@@ -2262,6 +2240,13 @@ impl Machine<'_> {
             ),
             "strategy_callback_conflict"
         );
+        // A lease that expired before its effect start was recorded
+        // (`lease_expired_before_start`) settles through this same path: the
+        // store cannot prove the claim's effect never ran, so the reclaim
+        // consumes one attempt of the run's budget and the retry path issues
+        // attempt N+1 under a fresh identity. A worker that keeps losing the
+        // start commit exhausts the budget and fails the run instead of
+        // reclaiming the same attempt forever.
         let retryable = retry_policy_allows(self.workflow, &current, class, code)
             && lineage_within_budget(
                 &self.snapshot,
@@ -2683,6 +2668,13 @@ fn retry_policy_allows(
     };
     command.attempt < limit
 }
+
+/// The failure code the durable store emits for a claim whose lease expired
+/// before its effect start was recorded. The machine settles it like any
+/// other transient failure — the code is the durable recovery contract the
+/// store writes and hosts observe in `failure_code`, so it is declared once
+/// here rather than spelled out on each side of the boundary.
+pub const LEASE_EXPIRED_BEFORE_START_CODE: &str = "lease_expired_before_start";
 
 fn validate_failure_code(code: &str) -> Result<()> {
     ensure!(

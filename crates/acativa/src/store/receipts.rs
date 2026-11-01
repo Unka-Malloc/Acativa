@@ -4,6 +4,12 @@ use serde_json::Value;
 
 use crate::ReducerEvent;
 
+/// The durable bound on one stored receipt: a receipt is the host's opaque
+/// record of one attempt outcome, not a payload channel, so an oversized one
+/// is refused with `strategy_receipt_too_large` rather than growing the
+/// database (and every read of it) without limit.
+pub(super) const MAX_RECEIPT_JSON_BYTES: usize = 32 * 1024;
+
 pub(super) fn initialize_schema(connection: &Connection) -> Result<()> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS strategy_command_receipts(
@@ -68,17 +74,17 @@ pub(super) fn persist(
     receipt: &Value,
     applied: bool,
 ) -> Result<()> {
+    let encoded = serde_json::to_string(receipt)?;
+    ensure!(
+        encoded.len() <= MAX_RECEIPT_JSON_BYTES,
+        "strategy_receipt_too_large"
+    );
     if applied {
         let inserted = transaction.execute(
             "INSERT INTO strategy_command_receipts(run_id, command_id, attempt_token, receipt_json)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(run_id, command_id, attempt_token) DO NOTHING",
-            params![
-                run_id,
-                command_id,
-                attempt_token,
-                serde_json::to_string(receipt)?
-            ],
+            params![run_id, command_id, attempt_token, encoded],
         )?;
         if inserted == 1 {
             return Ok(());

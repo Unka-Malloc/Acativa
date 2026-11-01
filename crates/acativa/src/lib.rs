@@ -103,8 +103,8 @@ pub use workflow::dispatch::{
 };
 pub use workflow::ir::*;
 pub use workflow::machine::{
-    CommandKind, CommandStatus, ReducerDelta, ReducerEvent, ReducerOutput, RunCommand, RunSnapshot,
-    effect_input_for, fallback_reason, reduce,
+    CommandKind, CommandStatus, LEASE_EXPIRED_BEFORE_START_CODE, ReducerDelta, ReducerEvent,
+    ReducerOutput, RunCommand, RunSnapshot, effect_input_for, fallback_reason, reduce,
 };
 pub use workflow::strategy::{
     BindingCandidate, BindingValue, StrategyAuthorization, StrategyDefinition,

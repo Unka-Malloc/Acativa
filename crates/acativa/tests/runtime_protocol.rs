@@ -239,7 +239,7 @@ fn workflow() -> WorkflowDefinition {
         entry: None,
         workset: None,
         retry: RetryPolicy {
-            max_attempts: 1,
+            max_attempts: 2,
             transient_only: true,
         },
     };
@@ -260,7 +260,7 @@ fn workflow() -> WorkflowDefinition {
             description: String::new(),
         },
         limits: WorkflowLimits {
-            max_attempts: 1,
+            max_attempts: 2,
             ..WorkflowLimits::default()
         },
         actor_slots: vec![ActorSlot::required_actor("worker", "Synthetic worker")],
@@ -657,20 +657,31 @@ fn recovery_preserves_held_claims_and_fences_only_expired_attempts() {
     let recovered = restarted.ok("recover", json!({ "runId": run_id }));
     assert_eq!(recovered["nextClaimExpiryUnixMs"], Value::Null);
     let recovered_snapshot: RunSnapshot = decode(recovered["snapshot"].clone());
-    let pending = &recovered_snapshot.commands[&old.id];
-    assert_eq!(pending.status, CommandStatus::Pending);
-    assert_eq!(pending.attempt, old.attempt);
+    // The expired attempt settles as consumed: the reclaim charges the run's
+    // attempt budget and issues a new command at the next attempt number
+    // under a fresh identity and fencing token.
+    assert_eq!(
+        recovered_snapshot.commands[&old.id].status,
+        CommandStatus::Cancelled
+    );
+    let pending = recovered_snapshot
+        .commands
+        .values()
+        .find(|command| command.status == CommandStatus::Pending)
+        .expect("the reclaim emitted the next attempt");
+    assert_ne!(pending.id, old.id);
+    assert_eq!(pending.attempt, old.attempt + 1);
     assert_ne!(pending.attempt_token, old.attempt_token);
     restarted.refuse(
         "event",
         event_payload(run_id, "first-owner", started_event(&old)),
-        Some("strategy_callback_stale"),
+        Some("strategy_callback_conflict"),
     );
     let reclaimed = restarted
         .claim(run_id, "second-owner")
         .expect("reclaimed command");
-    assert_eq!(reclaimed.id, old.id);
-    assert_eq!(reclaimed.attempt, old.attempt);
+    assert_eq!(reclaimed.id, pending.id);
+    assert_eq!(reclaimed.attempt, pending.attempt);
     assert_eq!(reclaimed.attempt_token, pending.attempt_token);
 
     let started = restarted.admit("started-expiry");
@@ -746,6 +757,35 @@ fn failed_effect_keeps_its_partial_receipt_without_reporting_success() {
     assert_eq!(decode::<RunSnapshot>(cli.ok("complete", payload)), failed);
     assert_eq!(cli.ok("receipt", receipt_query(run_id, &command)), receipt);
     assert!(cli.claim(run_id, "second-owner").is_none());
+    cli.finish();
+}
+
+#[test]
+fn prune_bounds_terminal_retention_and_reports_deletions() {
+    let fixture = Fixture::new();
+    let mut cli = fixture.cli();
+    for key in ["prune-first", "prune-second"] {
+        let snapshot = cli.admit(key);
+        let run_id = &snapshot.run_id;
+        let command = cli.claim(run_id, "first-owner").expect("synthetic command");
+        cli.start_and_authorize(run_id, &command, "first-owner");
+        cli.ok(
+            "complete",
+            completion(run_id, &command, json!({"key": key})),
+        );
+    }
+    cli.refuse(
+        "prune",
+        json!({ "keepTerminalRuns": 8193, "keepEventsPerRun": 1, "vacuum": false }),
+        Some("strategy_prune_bounds_invalid"),
+    );
+    let report = cli.ok(
+        "prune",
+        json!({ "keepTerminalRuns": 1, "keepEventsPerRun": 64, "vacuum": true }),
+    );
+    assert_eq!(report["runsPruned"], 1);
+    assert_eq!(report["receiptsPruned"], 1);
+    assert_eq!(report["vacuumed"], true);
     cli.finish();
 }
 

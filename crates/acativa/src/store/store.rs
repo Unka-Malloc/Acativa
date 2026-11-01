@@ -14,8 +14,8 @@ use super::{
 use crate::util::file_security;
 use crate::util::sqlite_contract;
 use crate::{
-    CommandStatus, FailureClass, ReducerEvent, RunCommand, RunSnapshot, StrategyRunStatus,
-    WorkflowDefinition, compile_workflow, reduce,
+    CommandStatus, FailureClass, LEASE_EXPIRED_BEFORE_START_CODE, ReducerEvent, RunCommand,
+    RunSnapshot, StrategyRunStatus, WorkflowDefinition, compile_workflow, reduce,
 };
 
 const DATABASE_FILE: &str = "strategies.sqlite3";
@@ -24,6 +24,40 @@ const DATABASE_FILE: &str = "strategies.sqlite3";
 /// the engine owns no legacy layout, so any other value is a foreign or
 /// future database and is refused rather than repaired.
 const META_VERSION: &str = "1";
+
+/// The ceiling [`StrategyStore::prune`] keep bounds are validated against:
+/// retention stays bounded by contract, not by configuration accident.
+pub const PRUNE_KEEP_CEILING: u64 = 8_192;
+
+/// The per-terminal-run event-log prune shared by `prune_terminal_events`
+/// and [`StrategyStore::prune`]: rows older than the newest `?1` sequences
+/// of their terminal run go; everything at or above that watermark stays.
+const TERMINAL_EVENT_PRUNE_SQL: &str = "DELETE FROM strategy_run_events
+     WHERE run_id IN (SELECT run_id FROM strategy_runs WHERE terminal=1)
+       AND sequence < COALESCE(
+           (SELECT MIN(sequence) FROM (
+               SELECT sequence FROM strategy_run_events retained
+               WHERE retained.run_id = strategy_run_events.run_id
+               ORDER BY sequence DESC LIMIT ?1)),
+           9223372036854775807)";
+
+/// What [`StrategyStore::prune`] removed, for the host's maintenance ledger.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PruneReport {
+    /// Terminal runs deleted, with their command rows, receipts and events.
+    pub runs_pruned: u64,
+    /// Event rows dropped from the terminal runs that were retained.
+    pub events_pruned: u64,
+    /// Receipts that left with the pruned runs.
+    pub receipts_pruned: u64,
+    /// Run-scoped ephemeral definitions left with no run, removed.
+    pub definitions_pruned: u64,
+    /// Transition intents deleted because their run no longer exists.
+    pub intents_pruned: u64,
+    /// Whether the file was checkpointed and vacuumed afterwards.
+    pub vacuumed: bool,
+}
 
 /// The host-bound identity of one strategy database.
 ///
@@ -955,19 +989,100 @@ impl StrategyStore {
         self.with_connection(|connection| {
             let keep = keep_per_run.min(i64::MAX as u64) as i64;
             connection
-                .execute(
-                    "DELETE FROM strategy_run_events
-                     WHERE run_id IN (SELECT run_id FROM strategy_runs WHERE terminal=1)
-                       AND sequence < COALESCE(
-                           (SELECT MIN(sequence) FROM (
-                               SELECT sequence FROM strategy_run_events retained
-                               WHERE retained.run_id = strategy_run_events.run_id
-                               ORDER BY sequence DESC LIMIT ?1)),
-                           9223372036854775807)",
-                    params![keep],
-                )
+                .execute(TERMINAL_EVENT_PRUNE_SQL, params![keep])
                 .map(|deleted| deleted as u64)
                 .map_err(Into::into)
+        })
+    }
+
+    /// Bound retained strategy state in one transaction: drop terminal runs
+    /// beyond the newest `keep_terminal_runs`, cap every remaining terminal
+    /// run's event log at `keep_events_per_run`, and reclaim the file with a
+    /// checkpoint and `VACUUM` when `vacuum` is set.
+    ///
+    /// Command rows, receipts and the event log leave with their run through
+    /// the declared cascades. Transition intents name their run without a
+    /// foreign key, so intents whose run no longer exists are deleted
+    /// explicitly; pending intents of retained runs stay — they are
+    /// unacknowledged deliveries, not history. Ephemeral definitions are
+    /// run-scoped internals: one left with no run at all is removed with its
+    /// bindings and authorizations, while the host's imported catalog is
+    /// never touched. Non-terminal runs and their history are never pruned —
+    /// a live run's audit trail is still load-bearing.
+    ///
+    /// The host calls this on whatever cadence its storage budget allows;
+    /// the keep bounds are validated against [`PRUNE_KEEP_CEILING`] so a
+    /// configuration mistake cannot turn pruning into unbounded retention.
+    pub fn prune(
+        &self,
+        keep_terminal_runs: u64,
+        keep_events_per_run: u64,
+        vacuum: bool,
+    ) -> Result<PruneReport> {
+        ensure!(
+            keep_terminal_runs <= PRUNE_KEEP_CEILING && keep_events_per_run <= PRUNE_KEEP_CEILING,
+            "strategy_prune_bounds_invalid"
+        );
+        self.with_connection(|connection| {
+            let keep_runs = keep_terminal_runs.min(i64::MAX as u64) as i64;
+            let keep_events = keep_events_per_run.min(i64::MAX as u64) as i64;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let receipts_pruned: i64 = transaction.query_row(
+                "SELECT COUNT(*) FROM strategy_command_receipts
+                 WHERE run_id IN (
+                     SELECT run_id FROM strategy_runs WHERE terminal=1
+                       AND run_id NOT IN (
+                         SELECT run_id FROM strategy_runs WHERE terminal=1
+                         ORDER BY updated_at DESC, run_id ASC LIMIT ?1))",
+                params![keep_runs],
+                |row| row.get(0),
+            )?;
+            let runs_pruned = transaction.execute(
+                "DELETE FROM strategy_runs WHERE terminal=1
+                   AND run_id NOT IN (
+                     SELECT run_id FROM strategy_runs WHERE terminal=1
+                     ORDER BY updated_at DESC, run_id ASC LIMIT ?1)",
+                params![keep_runs],
+            )?;
+            let intents_pruned = transaction.execute(
+                "DELETE FROM workflow_transition_intents
+                 WHERE run_id NOT IN (SELECT run_id FROM strategy_runs)",
+                [],
+            )?;
+            let events_pruned =
+                transaction.execute(TERMINAL_EVENT_PRUNE_SQL, params![keep_events])?;
+            let definitions_pruned = match &self.dialect.ephemeral_definition_prefix {
+                Some(prefix) if !prefix.is_empty() => transaction.execute(
+                    "DELETE FROM strategy_definitions
+                     WHERE substr(definition_id, 1, ?1) = ?2
+                       AND NOT EXISTS (
+                         SELECT 1 FROM strategy_runs
+                         WHERE revision_digest = strategy_definitions.revision_digest)",
+                    params![prefix.len() as i64, prefix],
+                )?,
+                _ => 0,
+            };
+            transaction.commit()?;
+            if vacuum {
+                // Checkpointing is only meaningful when the host prepared the
+                // file for WAL; on any other journal mode it is skipped and
+                // `VACUUM` alone rebuilds the file.
+                let journal_mode: String =
+                    connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+                if journal_mode == "wal" {
+                    connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+                }
+                connection.execute_batch("VACUUM")?;
+            }
+            Ok(PruneReport {
+                runs_pruned: runs_pruned as u64,
+                events_pruned: events_pruned as u64,
+                receipts_pruned: receipts_pruned as u64,
+                definitions_pruned: definitions_pruned as u64,
+                intents_pruned: intents_pruned as u64,
+                vacuumed: vacuum,
+            })
         })
     }
 
@@ -1351,11 +1466,15 @@ impl StrategyStore {
     /// no abandoned-host path: an unexpired claim stays held by its recorded
     /// owner, so process exit is neither lease revocation nor authority to
     /// repeat an external effect. Only the persisted lease clock resolves a
-    /// claim, and only in one of two ways: a claim whose effect never started
-    /// becomes claimable again with the same command and attempt number. A fresh
-    /// token fences the stale claimant without charging another effect attempt,
-    /// while a claim whose effect was already in flight stays in doubt and is
-    /// never blindly repeated.
+    /// claim, and only in one of two ways: a claim whose effect never recorded
+    /// a start is settled as a transient failure and immediately retried
+    /// through the attempt lineage — a new command at the next attempt number
+    /// under a fresh identity and fencing token. The store cannot prove that
+    /// claim's effect was never dispatched, so the reclaim consumes the run's
+    /// attempt budget; a worker that keeps losing the start commit exhausts
+    /// `maxAttempts` and fails the run instead of reclaiming forever. A claim
+    /// whose effect was already in flight stays in doubt and is never blindly
+    /// repeated.
     pub fn recover_next_expired_command(&self, run_id: &str) -> Result<bool> {
         self.with_connection(|connection| {
             let transaction =
@@ -1399,7 +1518,9 @@ impl StrategyStore {
             let workflow = workflow_for_revision(&transaction, &previous.definition_digest)?;
             let compiled = compile_workflow(workflow, &self.dialect.workflow_schema)?;
             let (class, code) = match command.status {
-                CommandStatus::Claimed => (FailureClass::Transient, "lease_expired_before_start"),
+                CommandStatus::Claimed => {
+                    (FailureClass::Transient, LEASE_EXPIRED_BEFORE_START_CODE)
+                }
                 _ => (FailureClass::InDoubt, "effect_outcome_unknown"),
             };
             let failure_event = ReducerEvent::CommandFailed {
@@ -1709,6 +1830,12 @@ pub fn schema_sql() -> Result<String> {
 }
 
 fn initialize_schema(connection: &mut Connection) -> Result<()> {
+    // WAL is chosen once, here, for databases this store itself creates.
+    // `journal_mode` is persisted in the file, not per connection, so no
+    // later connection ever reasserts it — a host-managed database opened
+    // through `open_existing_database` keeps whatever mode its owner
+    // prepared, with no `-wal`/`-shm` custody surprise it never opted into.
+    connection.execute_batch("PRAGMA journal_mode=WAL;")?;
     initialize_schema_through(connection)?;
     super::queue::initialize_schema(connection)?;
     super::subscriptions::initialize_schema(connection)?;
@@ -1800,7 +1927,9 @@ fn initialize_schema_through(connection: &mut Connection) -> Result<()> {
            ON strategy_commands(run_id, command_id)
            WHERE status='pending' AND kind!='authorization';
          CREATE INDEX IF NOT EXISTS strategy_commands_lease_idx
-           ON strategy_commands(lease_until) WHERE status IN ('claimed', 'running');",
+           ON strategy_commands(lease_until) WHERE status IN ('claimed', 'running');
+         CREATE INDEX IF NOT EXISTS strategy_commands_run_lease_idx
+           ON strategy_commands(run_id, lease_until) WHERE status IN ('claimed', 'running');",
     )?;
     connection.execute_batch(
         "CREATE INDEX IF NOT EXISTS strategy_runs_active_context_idx
@@ -1820,6 +1949,14 @@ fn validate_current_schema(connection: &mut Connection) -> Result<()> {
         version == META_VERSION,
         "strategy_schema_migration_required"
     );
+    // Index-only refinements are safe to apply in place on a file this store
+    // manages: `IF NOT EXISTS` upgrades an earlier layout without touching
+    // its rows, and the strict `open_existing_database` contract still owns
+    // host-prepared files.
+    connection.execute_batch(
+        "CREATE INDEX IF NOT EXISTS strategy_commands_run_lease_idx
+           ON strategy_commands(run_id, lease_until) WHERE status IN ('claimed', 'running');",
+    )?;
     super::queue::initialize_schema(connection)?;
     super::subscriptions::initialize_schema(connection)?;
     super::commit::initialize_schema(connection)?;
@@ -1903,9 +2040,13 @@ fn run_is_terminal(status: StrategyRunStatus) -> bool {
 }
 
 fn configure_connection(connection: &Connection) -> Result<()> {
+    // `journal_mode` is deliberately absent: it persists in the file, so a
+    // per-connection pragma would silently override the host's chosen mode
+    // on a database this store did not create. Files the store creates get
+    // WAL at initialization (see `initialize_schema`); host-supplied files
+    // keep the mode their owner prepared.
     connection.execute_batch(
         "PRAGMA foreign_keys=ON;
-         PRAGMA journal_mode=WAL;
          PRAGMA synchronous=FULL;
          PRAGMA busy_timeout=5000;",
     )?;
@@ -2697,22 +2838,222 @@ mod tests {
                 .is_err()
         );
         let recovered = store.run(&run.run_id).unwrap();
-        assert_eq!(recovered.commands.len(), 1);
+        // The expired attempt is settled, never reissued under the same
+        // identity: the reclaim consumed one attempt of the run's budget and
+        // retried through the lineage, so the replacement is a new command
+        // at the next attempt number under a fresh fencing token.
+        assert_eq!(recovered.commands.len(), 2);
         assert_eq!(
             recovered.commands[&claimed.id].status,
-            CommandStatus::Pending
+            CommandStatus::Cancelled
         );
-        assert_eq!(recovered.commands[&claimed.id].attempt, claimed.attempt);
+        let pending = recovered
+            .commands
+            .values()
+            .find(|command| command.status == CommandStatus::Pending)
+            .expect("the reclaim emitted the next attempt");
+        assert_ne!(pending.id, claimed.id);
+        assert_eq!(pending.attempt, claimed.attempt + 1);
+        assert_ne!(pending.attempt_token, claimed.attempt_token);
         let reclaimed = store
             .claim_next_command(&run.run_id, "new-claimant", now_ms() + 60_000)
             .unwrap()
             .unwrap();
-        assert_eq!(reclaimed.id, claimed.id);
-        assert_eq!(reclaimed.attempt, claimed.attempt);
+        assert_eq!(reclaimed.id, pending.id);
+        assert_eq!(reclaimed.attempt_token, pending.attempt_token);
         assert!(
             store
                 .renew_command_lease(&claimed.id, "claimant", now_ms() + 60_000)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn prune_removes_terminal_state_and_keeps_live_runs() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let revision = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        store
+            .register_definition(revision, revision, &workflow(), 1, 1)
+            .unwrap();
+        store
+            .update_binding(revision, "worker", "agent:test", "", "", None)
+            .unwrap();
+        let preview = store.authorization_preview(revision).unwrap();
+        let authorization = store
+            .grant_authorization(revision, &preview.authorization_digest)
+            .unwrap();
+
+        // Two terminal runs; each settled outcome leaves a durable receipt.
+        let mut terminal = Vec::new();
+        for key in ["prune-oldest", "prune-newest"] {
+            let run = store
+                .start_run(revision, json!({}), key, None, None)
+                .unwrap();
+            let command = store
+                .claim_next_command(&run.run_id, "claimant", now_ms() + 60_000)
+                .unwrap()
+                .unwrap();
+            store
+                .apply_owned_event(
+                    &run.run_id,
+                    "claimant",
+                    ReducerEvent::CommandStarted {
+                        command_id: command.id.clone(),
+                        attempt_token: command.attempt_token.clone(),
+                    },
+                )
+                .unwrap();
+            store
+                .authorize_effect(
+                    &run.run_id,
+                    &command.id,
+                    &command.attempt_token,
+                    &authorization.authorization_digest,
+                    "claimant",
+                    now_ms() + 60_000,
+                )
+                .unwrap();
+            let settled = store
+                .apply_owned_event_with_receipt(
+                    &run.run_id,
+                    "claimant",
+                    ReducerEvent::CommandSucceeded {
+                        command_id: command.id.clone(),
+                        attempt_token: command.attempt_token.clone(),
+                        output: json!({"key": key}),
+                    },
+                    json!({"receipt": key}),
+                )
+                .unwrap();
+            assert_eq!(settled.status, StrategyRunStatus::Completed);
+            terminal.push((run.run_id.clone(), command));
+        }
+        let live = store
+            .start_run(revision, json!({}), "prune-live", None, None)
+            .unwrap();
+
+        // Deterministic ordering: the first completed run is the oldest.
+        let connection = Connection::open(store.db_path()).unwrap();
+        connection
+            .execute(
+                "UPDATE strategy_runs SET updated_at=1 WHERE run_id=?1",
+                params![terminal[0].0],
+            )
+            .unwrap();
+        drop(connection);
+
+        for (keep_runs, keep_events) in [(PRUNE_KEEP_CEILING + 1, 1), (1, PRUNE_KEEP_CEILING + 1)] {
+            assert_eq!(
+                store
+                    .prune(keep_runs, keep_events, false)
+                    .unwrap_err()
+                    .to_string(),
+                "strategy_prune_bounds_invalid"
+            );
+        }
+        let report = store.prune(1, 1, true).unwrap();
+        assert_eq!(report.runs_pruned, 1);
+        assert_eq!(report.receipts_pruned, 1);
+        assert!(report.vacuumed);
+        assert!(store.run(&terminal[0].0).is_err());
+        assert!(
+            store
+                .command_receipt(
+                    &terminal[0].0,
+                    &terminal[0].1.id,
+                    &terminal[0].1.attempt_token
+                )
+                .unwrap()
+                .is_none(),
+            "a receipt leaves with its pruned run"
+        );
+        assert_eq!(
+            store.run(&terminal[1].0).unwrap().status,
+            StrategyRunStatus::Completed
+        );
+        assert!(
+            store
+                .command_receipt(
+                    &terminal[1].0,
+                    &terminal[1].1.id,
+                    &terminal[1].1.attempt_token
+                )
+                .unwrap()
+                .is_some()
+        );
+        assert!(store.run(&live.run_id).is_ok());
+    }
+
+    #[test]
+    fn oversized_receipts_are_refused_before_any_commit() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let revision = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        store
+            .register_definition(revision, revision, &workflow(), 1, 1)
+            .unwrap();
+        store
+            .update_binding(revision, "worker", "agent:test", "", "", None)
+            .unwrap();
+        let preview = store.authorization_preview(revision).unwrap();
+        let authorization = store
+            .grant_authorization(revision, &preview.authorization_digest)
+            .unwrap();
+        let run = store
+            .start_run(revision, json!({}), "receipt-cap", None, None)
+            .unwrap();
+        let command = store
+            .claim_next_command(&run.run_id, "claimant", now_ms() + 60_000)
+            .unwrap()
+            .unwrap();
+        store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CommandStarted {
+                    command_id: command.id.clone(),
+                    attempt_token: command.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        store
+            .authorize_effect(
+                &run.run_id,
+                &command.id,
+                &command.attempt_token,
+                &authorization.authorization_digest,
+                "claimant",
+                now_ms() + 60_000,
+            )
+            .unwrap();
+        let oversized = json!({"blob": "x".repeat(64 * 1024)});
+        assert_eq!(
+            store
+                .apply_owned_event_with_receipt(
+                    &run.run_id,
+                    "claimant",
+                    ReducerEvent::CommandSucceeded {
+                        command_id: command.id.clone(),
+                        attempt_token: command.attempt_token.clone(),
+                        output: json!({}),
+                    },
+                    oversized,
+                )
+                .unwrap_err()
+                .to_string(),
+            "strategy_receipt_too_large"
+        );
+        // The refusal happened inside the transaction: no outcome and no
+        // receipt committed, so the attempt is still running.
+        let snapshot = store.run(&run.run_id).unwrap();
+        assert_eq!(
+            snapshot.commands[&command.id].status,
+            CommandStatus::Running
+        );
+        assert!(
+            store
+                .command_receipt(&run.run_id, &command.id, &command.attempt_token)
+                .unwrap()
+                .is_none()
         );
     }
 

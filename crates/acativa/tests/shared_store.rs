@@ -584,18 +584,6 @@ fn receipts_require_authenticated_outcomes_not_nonterminal_events_or_claim_relea
         json!({}),
         "strategy_receipt_event_invalid",
     );
-    assert_refused_unchanged(
-        &store,
-        &run_id,
-        ReducerEvent::CommandFailed {
-            command_id: command.id.clone(),
-            attempt_token: command.attempt_token.clone(),
-            class: FailureClass::Transient,
-            code: "lease_expired_before_start".into(),
-        },
-        json!({}),
-        "strategy_receipt_event_invalid",
-    );
     let before = durable_state(&store);
     assert_eq!(
         store
@@ -610,6 +598,30 @@ fn receipts_require_authenticated_outcomes_not_nonterminal_events_or_claim_relea
         "strategy_lease_lost"
     );
     assert_eq!(durable_state(&store), before);
+    // An expired-claim failure is a settled outcome like any other: the
+    // event commits the attempt's failure and its receipt, it does not
+    // release the claim back to pending.
+    let release: RunSnapshot = store
+        .apply_owned_event_with_receipt(
+            &run_id,
+            CLAIMANT,
+            ReducerEvent::CommandFailed {
+                command_id: command.id.clone(),
+                attempt_token: command.attempt_token.clone(),
+                class: FailureClass::Transient,
+                code: acativa::LEASE_EXPIRED_BEFORE_START_CODE.into(),
+            },
+            json!({"released": true}),
+        )
+        .unwrap();
+    assert_eq!(release.commands[&command.id].status, CommandStatus::Failed);
+    assert_eq!(release.status, StrategyRunStatus::Failed);
+    assert_eq!(
+        store
+            .command_receipt(&run_id, &command.id, &command.attempt_token)
+            .unwrap(),
+        Some(json!({"released": true}))
+    );
 }
 
 #[test]

@@ -248,7 +248,8 @@ pub enum ClaimVerdict {
         owner: String,
         lease_until_unix_ms: i64,
     },
-    /// An expired claim never started, so this attempt may be re-dispatched.
+    /// An expired claim never started; the work may be re-dispatched through
+    /// the caller's attempt budget, never under this consumed attempt.
     Reclaimable { previous_owner: String },
     /// An expired claim was in flight; the outcome is unknown and must not be
     /// repeated by this caller.
@@ -327,8 +328,9 @@ pub enum RecoveryVerdict {
         owner: String,
         lease_until_unix_ms: i64,
     },
-    /// The lease expired before the effect started; the attempt may be
-    /// re-dispatched against the same attempt identity.
+    /// The lease expired before a start was recorded. The expired attempt is
+    /// consumed — the store cannot prove its effect never ran — so the work
+    /// is re-dispatched only through a new attempt under a fresh identity.
     Reclaimable { previous_owner: String },
     /// The lease expired while the effect was in flight. The outcome is
     /// unknown and stays owned by the previous owner until it is resolved.

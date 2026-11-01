@@ -1,6 +1,6 @@
 # Private runtime service
 
-Updated: 2026-10-31
+Updated: 2026-11-01
 
 ## Boundary
 
@@ -48,6 +48,12 @@ without SQLite's create flag. It does not create another database, migrate
 tables, change file permissions or assign `user_version`. The host must
 prepare and protect the shared file before launch.
 
+The service never overrides the file's persisted `journal_mode`: a database
+prepared for WAL keeps WAL, and a database in any other mode stays in that
+mode. Backup custody follows the chosen mode — under WAL, a safe copy needs
+the database file plus its `-wal`/`-shm` sidecars or a completed checkpoint;
+under a rollback journal the closed file alone is complete.
+
 The CLI has no transition observer, so it explicitly suppresses new transition
 intents. The Rust `RuntimeProtocol::new(store)` constructor and `serve` function
 preserve the observer setting of the store supplied by their caller.
@@ -71,7 +77,7 @@ responses; they are not durable operation identities.
 Each response is one JSON line, flushed before the next request is read:
 
 ```json
-{"protocol":"acativa.runtime.v1","id":1,"result":{"protocol":"acativa.runtime.v1","version":"0.2.2","workflowSchema":"acativa.workflow.v1","projectionSchema":"acativa.strategy-state.v1","operations":["describe","admit","snapshot","lookup","definition","claim","event","complete","receipt","authorize","renew","recover"]}}
+{"protocol":"acativa.runtime.v1","id":1,"result":{"protocol":"acativa.runtime.v1","version":"0.3.0","workflowSchema":"acativa.workflow.v1","projectionSchema":"acativa.strategy-state.v1","operations":["describe","admit","snapshot","lookup","definition","claim","event","complete","receipt","authorize","renew","recover","prune"]}}
 ```
 
 A response has exactly one of `result` and `error`. A successful `null` result
@@ -119,6 +125,7 @@ variant fields such as `command_id` and `attempt_token`.
 | `authorize` | `runId`, `commandId`, `attemptToken`, `expectedAuthorizationDigest`, `claimant`, `leaseUntilUnixMs` | `null` after the store's authority and ownership checks |
 | `renew` | `commandId`, `claimant`, `leaseUntilUnixMs` | `null` after lease renewal |
 | `recover` | `runId` | `{snapshot: RunSnapshot, nextClaimExpiryUnixMs: integer \| null}` |
+| `prune` | `keepTerminalRuns`, `keepEventsPerRun`, `vacuum` | `PruneReport` of the deleted terminal runs, events, receipts, definitions and intents, plus whether the file was vacuumed |
 
 The implementation authority is
 [`runtime/protocol.rs`](../crates/acativa/src/runtime/protocol.rs).
@@ -154,7 +161,10 @@ by the store, not arbitrary lifecycle events. The reducer event and receipt
 commit in the same transaction before a response is written. A failed effect
 can retain a partial receipt; that receipt does not turn the run into a success.
 The service does not interpret receipt contents or turn them into credentials
-or execution instructions.
+or execution instructions. A serialized receipt is capped at 32 KiB — a
+receipt is the host's opaque record of one outcome, not a payload channel —
+and an oversized one is refused with `strategy_receipt_too_large` before any
+state commits.
 
 An exact duplicate completion preserves the snapshot and event sequence.
 A conflicting outcome, altered receipt or stale attempt token is refused.
@@ -181,15 +191,45 @@ then returns the current snapshot and the next held claim expiry, if any:
 - **Held:** an unexpired claim remains held by its recorded owner even after
   the service or host process restarts. Another claimant receives no duplicate
   command.
-- **Reclaimable:** an expired claim that never started returns to `Pending`
-  with the same command ID and effect attempt number. A fresh attempt token
-  fences the previous claimant.
+- **Reclaimable:** an expired claim that never recorded a start is settled
+  as a transient failure and retried through the attempt budget: the store
+  issues a new command at the next attempt number under a fresh identity and
+  fencing token, and the expired attempt is never reissued under the same
+  identity. The store cannot prove the expired claim's effect was never
+  dispatched, so each reclaim consumes one attempt — a worker that keeps
+  losing its start commits exhausts `maxAttempts` and fails the run.
 - **InDoubt:** an expired, already-started effect remains fail-closed. It is
   not issued again merely because its lease expired or its process disappeared.
 
 Recovery changes durable dispatch state only. It never executes an effect or
 adds a new retry policy. `nextClaimExpiryUnixMs` allows the host to schedule
 its next recovery check without repeatedly polling a held claim.
+
+## Maintenance
+
+Definitions, run snapshots, command rows, transition events and receipts grow
+forever unless the host prunes them. `prune` bounds retained state in one
+transaction on whatever cadence the host's storage budget allows — after each
+batch of runs reaches a terminal state, or on a daily schedule for a busy
+store:
+
+- `keepTerminalRuns` is the number of newest terminal runs retained, ordered
+  by last update. Older terminal runs are deleted and their command rows,
+  event log and receipts leave through the declared cascades; transition
+  intents of deleted runs are dropped, and ephemeral definitions no run still
+  references are removed with their bindings and authorizations.
+- `keepEventsPerRun` caps each retained terminal run's event log at its newest
+  entries. Both keep values are validated against a fixed ceiling of 8192 and
+  refuse with `strategy_prune_bounds_invalid`, so a configuration mistake
+  cannot turn pruning into unbounded retention.
+- `vacuum` additionally checkpoints a WAL-mode file and `VACUUM`s it to
+  return freed pages to the filesystem. Vacuuming rewrites the database, so
+  schedule it when no other writer is active.
+
+Non-terminal runs and their history are never pruned: a live run's audit
+trail is still load-bearing, and pending transition intents of retained runs
+are unacknowledged deliveries, not history. The same `prune` is available on
+`StrategyStore::prune` for hosts embedding the store directly.
 
 ## Error vocabulary
 
@@ -213,6 +253,8 @@ strategy_authorization_required
 strategy_receipt_conflict
 strategy_receipt_missing
 strategy_receipt_event_invalid
+strategy_receipt_too_large
+strategy_prune_bounds_invalid
 strategy_run_not_found
 strategy_definition_not_found
 ```

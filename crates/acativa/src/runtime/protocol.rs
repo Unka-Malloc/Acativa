@@ -20,6 +20,7 @@ pub const OPERATIONS: &[&str] = &[
     "authorize",
     "renew",
     "recover",
+    "prune",
 ];
 
 #[derive(Serialize, Deserialize)]
@@ -69,6 +70,8 @@ impl From<anyhow::Error> for ProtocolError {
             "strategy_receipt_conflict" => Some("strategy_receipt_conflict"),
             "strategy_receipt_missing" => Some("strategy_receipt_missing"),
             "strategy_receipt_event_invalid" => Some("strategy_receipt_event_invalid"),
+            "strategy_receipt_too_large" => Some("strategy_receipt_too_large"),
+            "strategy_prune_bounds_invalid" => Some("strategy_prune_bounds_invalid"),
             "strategy_run_not_found" => Some("strategy_run_not_found"),
             "strategy_definition_not_found" => Some("strategy_definition_not_found"),
             _ => None,
@@ -187,6 +190,14 @@ struct Renew {
     command_id: String,
     claimant: String,
     lease_until_unix_ms: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Prune {
+    keep_terminal_runs: u64,
+    keep_events_per_run: u64,
+    vacuum: bool,
 }
 
 fn payload<T: DeserializeOwned>(value: Value) -> Result<T, ProtocolError> {
@@ -323,6 +334,14 @@ impl RuntimeProtocol {
                     "snapshot": self.store.run(&request.run_id)?,
                     "nextClaimExpiryUnixMs": self.store.next_claim_expiry(&request.run_id)?,
                 }))
+            }
+            "prune" => {
+                let request: Prune = payload(value)?;
+                encoded(self.store.prune(
+                    request.keep_terminal_runs,
+                    request.keep_events_per_run,
+                    request.vacuum,
+                )?)
             }
             _ => Err(ProtocolError::new("unsupported_operation")),
         }
