@@ -625,7 +625,7 @@ fn receipts_require_authenticated_outcomes_not_nonterminal_events_or_claim_relea
 }
 
 #[test]
-fn cancellation_receipts_preserve_in_doubt_late_result_refusal() {
+fn cancel_doubt_positions_settle_on_late_results_and_replay_idempotently() {
     for acknowledged in [true, false] {
         let fixture = DatabaseFixture::new();
         let store = fixture.open();
@@ -659,6 +659,14 @@ fn cancellation_receipts_preserve_in_doubt_late_result_refusal() {
                 StrategyRunStatus::Cancelled
             } else {
                 StrategyRunStatus::CancelInDoubt
+            }
+        );
+        assert_eq!(
+            settled.commands[&command.id].status,
+            if acknowledged {
+                CommandStatus::Cancelled
+            } else {
+                CommandStatus::InDoubt
             }
         );
         assert_eq!(
@@ -713,11 +721,11 @@ fn cancellation_receipts_preserve_in_doubt_late_result_refusal() {
             );
             assert_eq!(durable_state(&store), committed);
         } else {
-            // A verified outcome on the in-doubt position settles it
-            // instead of being refused: the acknowledgement reports the
-            // effect provably did not run, the position lands `Cancelled`,
-            // and the cancelling run finalises. Further reports meet a
-            // terminal command.
+            // The cancel-doubt shape: a verified outcome on the in-doubt
+            // position settles it instead of being refused — the
+            // acknowledgement reports the effect provably did not run,
+            // the position lands `Cancelled`, and the cancelling run
+            // finalises. Further reports meet a terminal command.
             let resolved: RunSnapshot = store
                 .apply_owned_event_with_receipt(
                     &run_id,
@@ -743,7 +751,7 @@ fn cancellation_receipts_preserve_in_doubt_late_result_refusal() {
 }
 
 #[test]
-fn in_doubt_failure_receipt_replay_is_idempotent_without_resolving_the_effect() {
+fn natural_doubt_positions_settle_on_late_results_and_replay_idempotently() {
     let fixture = DatabaseFixture::new();
     let store = fixture.open();
     let run_id = start_run(&store);
@@ -801,10 +809,13 @@ fn in_doubt_failure_receipt_replay_is_idempotent_without_resolving_the_effect() 
         still_unknown.commands[&command.id].status,
         CommandStatus::InDoubt
     );
+    assert_eq!(still_unknown.status, StrategyRunStatus::CancelInDoubt);
     assert_eq!(durable_state(&store), committed);
-    // A verified report settles the position to the reported terminal: a
-    // cancelling run then leaves `CancelInDoubt`, and further reports on
-    // the now-terminal command conflict as usual.
+    // The natural-doubt shape — no cancel was ever requested: a verified
+    // report settles the position to the reported terminal and the run
+    // follows that outcome through the declared failure edge, leaving
+    // `CancelInDoubt` for `Failed`. Further reports on the now-terminal
+    // command conflict as usual.
     let resolved = store
         .apply_owned_event_with_receipt(
             &run_id,
@@ -818,6 +829,7 @@ fn in_doubt_failure_receipt_replay_is_idempotent_without_resolving_the_effect() 
         )
         .unwrap();
     assert_eq!(resolved.commands[&command.id].status, CommandStatus::Failed);
+    assert_eq!(resolved.status, StrategyRunStatus::Failed);
     assert_refused_unchanged(
         &store,
         &run_id,

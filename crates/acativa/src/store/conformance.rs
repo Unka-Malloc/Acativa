@@ -2578,7 +2578,10 @@ fn a_partially_acknowledged_cancel_stays_in_doubt() {
         .apply_event(&run.run_id, ReducerEvent::CancelRequested)
         .unwrap();
 
-    // One position's outcome is unknowable; the other acknowledges its cancel.
+    // One position's outcome is unknowable; the other still awaits its
+    // cancel answer. The verified failure settles the in-doubt position,
+    // but the run stays `CancelInDoubt`: a terminal status may never be
+    // written while a sibling position is live.
     store
         .apply_owned_event(
             &run.run_id,
@@ -2589,7 +2592,51 @@ fn a_partially_acknowledged_cancel_stays_in_doubt() {
             },
         )
         .unwrap();
-    store
+    let settled = store
+        .apply_owned_event(
+            &run.run_id,
+            "claimant",
+            ReducerEvent::CommandFailed {
+                command_id: first.id.clone(),
+                attempt_token: first.attempt_token.clone(),
+                class: FailureClass::Permanent,
+                code: "verified_misfire".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        settled.commands[&first.id].status,
+        CommandStatus::Failed,
+        "the verified outcome lands on the position it names"
+    );
+    assert_eq!(
+        settled.commands[&second.id].status,
+        CommandStatus::CancelRequested
+    );
+    assert_eq!(
+        settled.status,
+        StrategyRunStatus::CancelInDoubt,
+        "a run with a live sibling position may never report Cancelled"
+    );
+
+    // Replaying the same verified report settles nothing twice.
+    let replayed = store
+        .apply_owned_event(
+            &run.run_id,
+            "claimant",
+            ReducerEvent::CommandFailed {
+                command_id: first.id.clone(),
+                attempt_token: first.attempt_token.clone(),
+                class: FailureClass::Permanent,
+                code: "verified_misfire".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(replayed, settled, "a duplicate settlement is idempotent");
+
+    // The remaining position acknowledges: nothing is live, and the
+    // cancelling run leaves `CancelInDoubt` for `Cancelled`.
+    let resolved = store
         .apply_owned_event(
             &run.run_id,
             "claimant",
@@ -2599,16 +2646,93 @@ fn a_partially_acknowledged_cancel_stays_in_doubt() {
             },
         )
         .unwrap();
-
-    let snapshot = store.run(&run.run_id).unwrap();
     assert_eq!(
-        snapshot.commands[&second.id].status,
+        resolved.commands[&second.id].status,
         CommandStatus::Cancelled
     );
-    assert_eq!(snapshot.commands[&first.id].status, CommandStatus::InDoubt);
-    assert_eq!(
-        snapshot.status,
-        StrategyRunStatus::CancelInDoubt,
-        "a run with an in-doubt position may never report Cancelled"
+    assert_eq!(resolved.status, StrategyRunStatus::Cancelled);
+    assert_eq!(resolved.diagnostic_code, None);
+}
+
+/// A workset item settled out of doubt by a verified failure takes the
+/// declared failure edge exactly like a first-hand report: the run's
+/// terminal shape is the one the graph declared, not a hard `Failed`
+/// stamped beside a live sibling.
+#[test]
+fn a_settled_in_doubt_workset_item_takes_its_declared_failure_edge() {
+    let workflow = workset_probe_workflow(WorkflowLimits::default());
+    let (mut snapshot, commands) = start_run(
+        &workflow,
+        json!({"worksets": {"tasks": [{"id": "a"}, {"id": "b"}]}}),
     );
+    let a = find_item(&commands, "a").clone();
+    let b = find_item(&commands, "b").clone();
+    for command in [&a, &b] {
+        snapshot = fence(&snapshot, &workflow, command);
+    }
+    // Natural doubt on `a`; a final failure on `b` cannot roll the visit
+    // up while `a` is unresolved.
+    snapshot = reduce(
+        &workflow,
+        &snapshot,
+        ReducerEvent::CommandFailed {
+            command_id: a.id.clone(),
+            attempt_token: a.attempt_token.clone(),
+            class: FailureClass::InDoubt,
+            code: "effect_outcome_unknown".into(),
+        },
+    )
+    .unwrap()
+    .snapshot;
+    snapshot = reduce(
+        &workflow,
+        &snapshot,
+        ReducerEvent::CommandFailed {
+            command_id: b.id.clone(),
+            attempt_token: b.attempt_token.clone(),
+            class: FailureClass::Permanent,
+            code: "effect_b".into(),
+        },
+    )
+    .unwrap()
+    .snapshot;
+    assert_eq!(snapshot.status, StrategyRunStatus::CancelInDoubt);
+    assert!(!snapshot.state_visits.contains_key("fail-a"));
+
+    // The verified report settles `a` to `Failed`; with nothing live the
+    // workset rolls its failure up through the declared guarded edge.
+    let settled = reduce(
+        &workflow,
+        &snapshot,
+        ReducerEvent::CommandFailed {
+            command_id: a.id.clone(),
+            attempt_token: a.attempt_token.clone(),
+            class: FailureClass::Permanent,
+            code: "effect_a".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        settled.snapshot.commands[&a.id].status,
+        CommandStatus::Failed
+    );
+    assert_eq!(settled.snapshot.status, StrategyRunStatus::Failed);
+    assert_eq!(settled.snapshot.state_visits.get("fail-a"), Some(&1));
+    assert!(!settled.snapshot.state_visits.contains_key("fail-other"));
+
+    // The same settlement replayed against the resolved position is a
+    // no-op: the reported outcome is already the durable record.
+    let replay = reduce(
+        &workflow,
+        &settled.snapshot,
+        ReducerEvent::CommandFailed {
+            command_id: a.id.clone(),
+            attempt_token: a.attempt_token.clone(),
+            class: FailureClass::Permanent,
+            code: "effect_a".into(),
+        },
+    )
+    .unwrap();
+    assert!(!replay.applied);
+    assert_eq!(replay.snapshot, settled.snapshot);
 }

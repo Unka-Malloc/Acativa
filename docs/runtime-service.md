@@ -173,6 +173,16 @@ without a receipt. `event` remains the receipt-free SDK event operation; use
 `complete` when recording an effect outcome whose receipt must be durable
 with it.
 
+A terminal report on an in-doubt position settles it rather than being
+refused. A run nobody cancelled follows the reported outcome through the
+declared edges like a first-hand report — success resumes the graph, a
+failure takes the declared failure edge, and an acknowledgement that the
+effect provably did not run resolves the position `Cancelled` and the
+run `Failed` when the doubt alone was holding it. A run still cancelling
+records the outcome and its declared shared writes without resuming the
+graph. Only a report conflicting with an already-terminal position is
+refused, and a settlement replayed is a no-op.
+
 A broken output pipe stops serving after any operation that has already
 committed. There is no rollback or automatic request replay. A missing reply
 is not evidence that an effect failed and is never permission to rerun paid
@@ -224,11 +234,14 @@ store:
   external effect may already have executed, and it stays until every
   position resolves. Resolution is the host reporting the verified outcome
   through the ordinary callback events: `CommandSucceeded` or
-  `CommandFailed` when the effect provably ran (a run still cancelling
-  records the outcome without resuming the graph), or
-  `CancellationAcknowledged` when it provably did not — the run then
-  leaves `CancelInDoubt` for `Cancelled`, or `Failed` when the doubt
-  alone was holding it, and prunes like any other terminal run.
+  `CommandFailed` when the effect provably ran, or
+  `CancellationAcknowledged` when it provably did not. A run still
+  cancelling records the outcome and its declared shared writes without
+  resuming the graph, and leaves `CancelInDoubt` for `Cancelled` once
+  every position resolves. A run nobody cancelled follows the reported
+  outcome through its declared edges instead — `Failed` when the doubt
+  alone was holding it, resumed otherwise. Either way a resolved run
+  prunes like any other terminal run.
 - `keepEventsPerRun` caps each retained terminal run's event log at its newest
   entries. Both keep values are validated against a fixed ceiling of 8192 and
   refuse with `strategy_prune_bounds_invalid`, so a configuration mistake
