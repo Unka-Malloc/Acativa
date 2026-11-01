@@ -155,7 +155,7 @@ jobs:
       - name: Verify
         if: steps.version.outputs.release == 'true'
         run: |
-          cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --all-targets
+          scripts/verify.sh
       # Every mode runs the release-shaped bump: the manifest rewriter is
       # hand-written, and a rehearsal that skipped it would let a defect
       # surface for the first time inside the OIDC job — after the approval

@@ -60,7 +60,7 @@ jobs:
 
       - name: Verify
         run: |
-          cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace --all-targets
+          scripts/verify.sh
 
       # Provenance: a hand edit to a generated file changes its hash, so
       # recompute every output recorded in .github/release.lock and fail on
