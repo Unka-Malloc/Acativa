@@ -328,6 +328,13 @@ pub struct RunSnapshot {
     pub commands: BTreeMap<String, RunCommand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic_code: Option<String>,
+    /// Whether a `CancelRequested` event reached this run. In-doubt
+    /// positions hold a cancelling run in `CancelInDoubt`; when the host
+    /// reports their verified outcome a cancelling run settles to
+    /// `Cancelled`, while the same report on an uncancelled run follows
+    /// the reported outcome instead.
+    #[serde(default)]
+    pub cancel_requested: bool,
 }
 
 impl RunSnapshot {
@@ -359,6 +366,7 @@ impl RunSnapshot {
             context_id: None,
             run_binding: None,
             cwd: None,
+            cancel_requested: false,
             pending_callbacks: Vec::new(),
             commands: BTreeMap::new(),
             diagnostic_code: None,
@@ -2100,6 +2108,14 @@ impl Machine<'_> {
         output: Value,
     ) -> Result<()> {
         let output_digest = sha256_hex(&serde_json::to_vec(&output)?);
+        // A report on an in-doubt position is the host asserting the
+        // outcome it verified externally: the command settles to the
+        // reported terminal instead of staying unreachable forever.
+        let was_in_doubt = self
+            .snapshot
+            .commands
+            .get(command_id)
+            .is_some_and(|command| command.status == CommandStatus::InDoubt);
         let (state_id, state_visit, binding_id, binding_ordinal, session_policy, duplicate) = {
             let command = self
                 .snapshot
@@ -2129,7 +2145,10 @@ impl Machine<'_> {
                 ensure!(
                     matches!(
                         command.status,
-                        CommandStatus::Pending | CommandStatus::Claimed | CommandStatus::Running
+                        CommandStatus::Pending
+                            | CommandStatus::Claimed
+                            | CommandStatus::Running
+                            | CommandStatus::InDoubt
                     ),
                     "strategy_callback_conflict"
                 );
@@ -2149,6 +2168,12 @@ impl Machine<'_> {
             return Ok(());
         }
         self.set_command_status(command_id, CommandStatus::Succeeded);
+        if was_in_doubt && self.snapshot.cancel_requested {
+            // A run under cancellation records the verified outcome but
+            // never resumes the graph.
+            self.reconcile_in_doubt();
+            return Ok(());
+        }
         let own_writes = self.apply_shared_writes(command_id, &state_id, state_visit, &output)?;
         if session_policy != SessionPolicy::New
             && let (Some(binding_id), Some(session_id)) = (
@@ -2236,10 +2261,35 @@ impl Machine<'_> {
         ensure!(
             matches!(
                 current.status,
-                CommandStatus::Pending | CommandStatus::Claimed | CommandStatus::Running
+                CommandStatus::Pending
+                    | CommandStatus::Claimed
+                    | CommandStatus::Running
+                    | CommandStatus::InDoubt
             ),
             "strategy_callback_conflict"
         );
+        if current.status == CommandStatus::InDoubt {
+            // A verified report on an in-doubt position settles it
+            // outright: the attempt already ran its uncertain course, so
+            // no retry classification applies — and a run held in
+            // `CancelInDoubt` resolves once no position stays in doubt.
+            // Reporting `InDoubt` again is a no-op, not a settlement.
+            if class == FailureClass::InDoubt {
+                self.applied = false;
+                return Ok(());
+            }
+            let command = self
+                .snapshot
+                .commands
+                .get_mut(command_id)
+                .ok_or_else(|| anyhow!("strategy_callback_stale"))?;
+            command.failure_class = Some(class);
+            command.failure_code = Some(code.to_owned());
+            self.set_command_status(command_id, CommandStatus::Failed);
+            self.snapshot.diagnostic_code = Some(code.to_owned());
+            self.reconcile_in_doubt();
+            return Ok(());
+        }
         // A lease that expired before its effect start was recorded
         // (`lease_expired_before_start`) settles through this same path: the
         // store cannot prove the claim's effect never ran, so the reclaim
@@ -2444,6 +2494,7 @@ impl Machine<'_> {
             self.applied = false;
             return Ok(());
         }
+        self.snapshot.cancel_requested = true;
         self.snapshot.pending_callbacks.clear();
         let mut in_flight = false;
         let mut in_doubt = false;
@@ -2490,12 +2541,27 @@ impl Machine<'_> {
             self.applied = false;
             return Ok(());
         }
-        self.transition_command(
-            command_id,
-            attempt_token,
-            CommandStatus::CancelRequested,
-            CommandStatus::Cancelled,
-        )?;
+        {
+            let command = self
+                .snapshot
+                .commands
+                .get(command_id)
+                .ok_or_else(|| anyhow!("strategy_callback_stale"))?;
+            ensure!(
+                command.attempt_token == attempt_token,
+                "strategy_callback_stale"
+            );
+            // An acknowledgement also settles an in-doubt position: the
+            // host asserts the effect provably did not run.
+            ensure!(
+                matches!(
+                    command.status,
+                    CommandStatus::CancelRequested | CommandStatus::InDoubt
+                ),
+                "strategy_callback_conflict"
+            );
+        }
+        self.set_command_status(command_id, CommandStatus::Cancelled);
         if self.snapshot.commands.values().all(|command| {
             !matches!(
                 command.status,
@@ -2537,6 +2603,26 @@ impl Machine<'_> {
         self.snapshot.status = StrategyRunStatus::CancelInDoubt;
         self.snapshot.diagnostic_code = Some("cancellation_outcome_unknown".into());
         Ok(())
+    }
+
+    /// Once no position stays in doubt a `CancelInDoubt` run resolves:
+    /// to `Cancelled` when a cancel was requested, to `Failed` when the
+    /// doubt itself was the thing holding the run.
+    fn reconcile_in_doubt(&mut self) {
+        if self.snapshot.status != StrategyRunStatus::CancelInDoubt
+            || self
+                .snapshot
+                .commands
+                .values()
+                .any(|command| command.status == CommandStatus::InDoubt)
+        {
+            return;
+        }
+        self.snapshot.status = if self.snapshot.cancel_requested {
+            StrategyRunStatus::Cancelled
+        } else {
+            StrategyRunStatus::Failed
+        };
     }
 }
 

@@ -222,7 +222,13 @@ store:
   `claimed`, `running`, `cancel-requested` or `in-doubt` command — a
   `CancelInDoubt` run's command row is the only durable record that an
   external effect may already have executed, and it stays until every
-  position resolves so a late provider result can still settle.
+  position resolves. Resolution is the host reporting the verified outcome
+  through the ordinary callback events: `CommandSucceeded` or
+  `CommandFailed` when the effect provably ran (a run still cancelling
+  records the outcome without resuming the graph), or
+  `CancellationAcknowledged` when it provably did not — the run then
+  leaves `CancelInDoubt` for `Cancelled`, or `Failed` when the doubt
+  alone was holding it, and prunes like any other terminal run.
 - `keepEventsPerRun` caps each retained terminal run's event log at its newest
   entries. Both keep values are validated against a fixed ceiling of 8192 and
   refuse with `strategy_prune_bounds_invalid`, so a configuration mistake

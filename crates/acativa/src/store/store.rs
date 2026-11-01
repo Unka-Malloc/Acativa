@@ -3683,6 +3683,307 @@ mod tests {
         );
     }
 
+    /// The host's verified report on an in-doubt position settles it
+    /// through the ordinary callback events: the position lands on the
+    /// reported terminal and the cancelling run leaves `CancelInDoubt`
+    /// instead of waiting on an answer that may never arrive.
+    #[test]
+    fn a_verified_outcome_settles_an_in_doubt_position() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let revision = "7777777777777777777777777777777777777777777777777777777777777777";
+        store
+            .register_definition(revision, revision, &workflow(), 1, 1)
+            .unwrap();
+        store
+            .update_binding(revision, "worker", "agent:test", "", "", None)
+            .unwrap();
+        let preview = store.authorization_preview(revision).unwrap();
+        store
+            .grant_authorization(revision, &preview.authorization_digest)
+            .unwrap();
+        let run = store
+            .start_run(revision, json!({}), "settle-in-doubt", None, None)
+            .unwrap();
+        let claimed = store
+            .claim_next_command(&run.run_id, "claimant", now_ms() + 60_000)
+            .unwrap()
+            .unwrap();
+        store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CommandStarted {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        store
+            .apply_event(&run.run_id, ReducerEvent::CancelRequested)
+            .unwrap();
+        store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CancellationUnknown {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.run(&run.run_id).unwrap().status,
+            StrategyRunStatus::CancelInDoubt
+        );
+
+        // The host inspected the external effect and reports the verified
+        // failure: the position settles and the cancellation finalises.
+        let settled = store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CommandFailed {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                    class: FailureClass::Permanent,
+                    code: "verified_misfire".to_string(),
+                },
+            )
+            .unwrap();
+        assert_eq!(settled.commands[&claimed.id].status, CommandStatus::Failed);
+        assert_eq!(settled.status, StrategyRunStatus::Cancelled);
+
+        // The same verified-success report on an acknowledged position
+        // settles it as `Cancelled`, likewise releasing the run.
+        let run = store
+            .start_run(revision, json!({}), "settle-in-doubt-ack", None, None)
+            .unwrap();
+        let claimed = store
+            .claim_next_command(&run.run_id, "claimant", now_ms() + 60_000)
+            .unwrap()
+            .unwrap();
+        store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CommandStarted {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        store
+            .apply_event(&run.run_id, ReducerEvent::CancelRequested)
+            .unwrap();
+        store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CancellationUnknown {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        let settled = store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CancellationAcknowledged {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            settled.commands[&claimed.id].status,
+            CommandStatus::Cancelled
+        );
+        assert_eq!(settled.status, StrategyRunStatus::Cancelled);
+    }
+
+    /// An in-doubt position that did not come from a cancel resolves to
+    /// the verified outcome instead of holding the run forever: a
+    /// reported success drives the state machine onward like any other.
+    #[test]
+    fn a_verified_success_unblocks_a_natural_in_doubt() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let revision = "8888888888888888888888888888888888888888888888888888888888888888";
+        store
+            .register_definition(revision, revision, &workflow(), 1, 1)
+            .unwrap();
+        store
+            .update_binding(revision, "worker", "agent:test", "", "", None)
+            .unwrap();
+        let preview = store.authorization_preview(revision).unwrap();
+        store
+            .grant_authorization(revision, &preview.authorization_digest)
+            .unwrap();
+        let run = store
+            .start_run(revision, json!({}), "natural-in-doubt", None, None)
+            .unwrap();
+        let claimed = store
+            .claim_next_command(&run.run_id, "claimant", now_ms() + 60_000)
+            .unwrap()
+            .unwrap();
+        store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CommandStarted {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        let doubted = store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CommandFailed {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                    class: FailureClass::InDoubt,
+                    code: "effect_outcome_unknown".to_string(),
+                },
+            )
+            .unwrap();
+        assert_eq!(doubted.status, StrategyRunStatus::CancelInDoubt);
+        assert_eq!(doubted.commands[&claimed.id].status, CommandStatus::InDoubt);
+
+        // The host verified the effect did complete: the ordinary success
+        // report settles the position and drives the run to completion.
+        let settled = store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CommandSucceeded {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                    output: json!({"verified": true}),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            settled.commands[&claimed.id].status,
+            CommandStatus::Succeeded
+        );
+        assert_eq!(settled.status, StrategyRunStatus::Completed);
+    }
+
+    /// A run loses its retention exemption once its in-doubt positions
+    /// settle: with nothing in flight it is ordinary terminal history and
+    /// prunes by the same keep bound as every other finished run.
+    #[test]
+    fn a_settled_in_doubt_run_becomes_prunable() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let revision = "9999999999999999999999999999999999999999999999999999999999999999";
+        store
+            .register_definition(revision, revision, &workflow(), 1, 1)
+            .unwrap();
+        store
+            .update_binding(revision, "worker", "agent:test", "", "", None)
+            .unwrap();
+        let preview = store.authorization_preview(revision).unwrap();
+        store
+            .grant_authorization(revision, &preview.authorization_digest)
+            .unwrap();
+        let doubt = store
+            .start_run(revision, json!({}), "prune-settled-in-doubt", None, None)
+            .unwrap();
+        let claimed = store
+            .claim_next_command(&doubt.run_id, "claimant", now_ms() + 60_000)
+            .unwrap()
+            .unwrap();
+        store
+            .apply_owned_event(
+                &doubt.run_id,
+                "claimant",
+                ReducerEvent::CommandStarted {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        store
+            .apply_event(&doubt.run_id, ReducerEvent::CancelRequested)
+            .unwrap();
+        store
+            .apply_owned_event(
+                &doubt.run_id,
+                "claimant",
+                ReducerEvent::CancellationUnknown {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        let settled = store
+            .apply_owned_event(
+                &doubt.run_id,
+                "claimant",
+                ReducerEvent::CancellationAcknowledged {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        assert_eq!(settled.status, StrategyRunStatus::Cancelled);
+
+        let kept = store
+            .start_run(revision, json!({}), "prune-kept-terminal", None, None)
+            .unwrap();
+        let command = store
+            .claim_next_command(&kept.run_id, "claimant", now_ms() + 60_000)
+            .unwrap()
+            .unwrap();
+        store
+            .apply_owned_event(
+                &kept.run_id,
+                "claimant",
+                ReducerEvent::CommandStarted {
+                    command_id: command.id.clone(),
+                    attempt_token: command.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        store
+            .apply_owned_event(
+                &kept.run_id,
+                "claimant",
+                ReducerEvent::CommandSucceeded {
+                    command_id: command.id.clone(),
+                    attempt_token: command.attempt_token.clone(),
+                    output: json!({}),
+                },
+            )
+            .unwrap();
+
+        // The settled run is the older terminal row; the completed one is
+        // the newest and stays under keep_terminal_runs.
+        let connection = Connection::open(store.db_path()).unwrap();
+        for (stamp, run_id) in [(1, &doubt.run_id), (2, &kept.run_id)] {
+            connection
+                .execute(
+                    "UPDATE strategy_runs SET updated_at=?2 WHERE run_id=?1",
+                    params![run_id, stamp],
+                )
+                .unwrap();
+        }
+        drop(connection);
+
+        let report = store.prune(1, 1, false).unwrap();
+        assert_eq!(
+            report.runs_pruned, 1,
+            "the resolved run is ordinary history"
+        );
+        assert!(store.run(&doubt.run_id).is_err());
+        assert_eq!(
+            store.run(&kept.run_id).unwrap().status,
+            StrategyRunStatus::Completed
+        );
+    }
+
     /// The in-memory store's scratch file lives in a directory only this user
     /// can read and disappears with the last handle.
     #[test]
