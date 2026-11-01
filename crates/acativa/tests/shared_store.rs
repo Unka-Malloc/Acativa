@@ -232,7 +232,7 @@ fn exported_schema_round_trips_canonical_layouts_and_seed_rows() {
                     .any(|table| table == "strategy_command_receipts")
             );
             for table in tables {
-                sqlite_contract::validate_table(&restored, reference, &table, None)?;
+                sqlite_contract::validate_table(&restored, reference, &table, None, &[])?;
             }
             for table in [
                 "strategy_meta",

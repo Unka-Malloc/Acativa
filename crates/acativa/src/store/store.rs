@@ -41,6 +41,23 @@ const TERMINAL_EVENT_PRUNE_SQL: &str = "DELETE FROM strategy_run_events
                ORDER BY sequence DESC LIMIT ?1)),
            9223372036854775807)";
 
+/// The doomed-run set [`StrategyStore::prune`] deletes: terminal runs beyond
+/// the newest `?1`-run window that own no command whose effect may still be
+/// in flight. `claimed`, `running`, `cancel-requested` and `in-doubt` rows
+/// are unresolved provider calls — like the usage ledger's reserved/unknown
+/// reservations they survive their run's prune, so a late result still has
+/// the durable record it settles against and the maintenance reader keeps
+/// reporting the blocker.
+const DOOMED_RUNS_SQL: &str = "SELECT run_id FROM strategy_runs
+     WHERE terminal=1
+       AND run_id NOT IN (
+           SELECT run_id FROM strategy_runs WHERE terminal=1
+           ORDER BY updated_at DESC, run_id ASC LIMIT ?1)
+       AND NOT EXISTS (
+           SELECT 1 FROM strategy_commands
+           WHERE strategy_commands.run_id = strategy_runs.run_id
+             AND status IN ('claimed', 'running', 'cancel-requested', 'in-doubt'))";
+
 /// What [`StrategyStore::prune`] removed, for the host's maintenance ledger.
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -175,7 +192,7 @@ impl StrategyStore {
         let mut reference = Connection::open_in_memory()?;
         initialize_schema(&mut reference)?;
         for table in sqlite_contract::tables(&reference)? {
-            sqlite_contract::validate_table(&connection, &reference, &table, None)?;
+            sqlite_contract::validate_table(&connection, &reference, &table, None, &[])?;
         }
         Ok(Self {
             db_path: path.to_owned(),
@@ -1001,9 +1018,14 @@ impl StrategyStore {
     /// checkpoint and `VACUUM` when `vacuum` is set.
     ///
     /// Command rows, receipts and the event log leave with their run through
-    /// the declared cascades. Transition intents name their run without a
-    /// foreign key, so intents whose run no longer exists are deleted
-    /// explicitly; pending intents of retained runs stay — they are
+    /// the declared cascades. A terminal run is never doomed while it still
+    /// owns a `claimed`, `running`, `cancel-requested` or `in-doubt`
+    /// command: that row is the only durable record that an external effect
+    /// may already have executed, and deleting it would strand a late
+    /// provider result as `strategy_run_not_found` — a `CancelInDoubt` run
+    /// stays until every position resolves. Transition intents name their
+    /// run without a foreign key, so intents whose run no longer exists are
+    /// deleted explicitly; pending intents of retained runs stay — they are
     /// unacknowledged deliveries, not history. Ephemeral definitions are
     /// run-scoped internals: one left with no run at all is removed with its
     /// bindings and authorizations, while the host's imported catalog is
@@ -1012,7 +1034,9 @@ impl StrategyStore {
     ///
     /// The host calls this on whatever cadence its storage budget allows;
     /// the keep bounds are validated against [`PRUNE_KEEP_CEILING`] so a
-    /// configuration mistake cannot turn pruning into unbounded retention.
+    /// configuration mistake cannot turn pruning into unbounded retention,
+    /// and `keep_terminal_runs` must be nonzero so a prune can never erase
+    /// every settled record at once.
     pub fn prune(
         &self,
         keep_terminal_runs: u64,
@@ -1020,7 +1044,8 @@ impl StrategyStore {
         vacuum: bool,
     ) -> Result<PruneReport> {
         ensure!(
-            keep_terminal_runs <= PRUNE_KEEP_CEILING && keep_events_per_run <= PRUNE_KEEP_CEILING,
+            (1..=PRUNE_KEEP_CEILING).contains(&keep_terminal_runs)
+                && keep_events_per_run <= PRUNE_KEEP_CEILING,
             "strategy_prune_bounds_invalid"
         );
         self.with_connection(|connection| {
@@ -1028,21 +1053,16 @@ impl StrategyStore {
             let keep_events = keep_events_per_run.min(i64::MAX as u64) as i64;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let doomed = DOOMED_RUNS_SQL;
             let receipts_pruned: i64 = transaction.query_row(
-                "SELECT COUNT(*) FROM strategy_command_receipts
-                 WHERE run_id IN (
-                     SELECT run_id FROM strategy_runs WHERE terminal=1
-                       AND run_id NOT IN (
-                         SELECT run_id FROM strategy_runs WHERE terminal=1
-                         ORDER BY updated_at DESC, run_id ASC LIMIT ?1))",
+                &format!(
+                    "SELECT COUNT(*) FROM strategy_command_receipts WHERE run_id IN ({doomed})"
+                ),
                 params![keep_runs],
                 |row| row.get(0),
             )?;
             let runs_pruned = transaction.execute(
-                "DELETE FROM strategy_runs WHERE terminal=1
-                   AND run_id NOT IN (
-                     SELECT run_id FROM strategy_runs WHERE terminal=1
-                     ORDER BY updated_at DESC, run_id ASC LIMIT ?1)",
+                &format!("DELETE FROM strategy_runs WHERE run_id IN ({doomed})"),
                 params![keep_runs],
             )?;
             let intents_pruned = transaction.execute(
@@ -1929,7 +1949,9 @@ fn initialize_schema_through(connection: &mut Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS strategy_commands_lease_idx
            ON strategy_commands(lease_until) WHERE status IN ('claimed', 'running');
          CREATE INDEX IF NOT EXISTS strategy_commands_run_lease_idx
-           ON strategy_commands(run_id, lease_until) WHERE status IN ('claimed', 'running');",
+           ON strategy_commands(run_id, lease_until) WHERE status IN ('claimed', 'running');
+         CREATE INDEX IF NOT EXISTS strategy_commands_run_idx
+           ON strategy_commands(run_id);",
     )?;
     connection.execute_batch(
         "CREATE INDEX IF NOT EXISTS strategy_runs_active_context_idx
@@ -1952,10 +1974,14 @@ fn validate_current_schema(connection: &mut Connection) -> Result<()> {
     // Index-only refinements are safe to apply in place on a file this store
     // manages: `IF NOT EXISTS` upgrades an earlier layout without touching
     // its rows, and the strict `open_existing_database` contract still owns
-    // host-prepared files.
+    // host-prepared files. Every name here is declared in
+    // `INDEX_REFINEMENTS` so the published-layout check admits either side
+    // of the upgrade.
     connection.execute_batch(
         "CREATE INDEX IF NOT EXISTS strategy_commands_run_lease_idx
-           ON strategy_commands(run_id, lease_until) WHERE status IN ('claimed', 'running');",
+           ON strategy_commands(run_id, lease_until) WHERE status IN ('claimed', 'running');
+         CREATE INDEX IF NOT EXISTS strategy_commands_run_idx
+           ON strategy_commands(run_id);",
     )?;
     super::queue::initialize_schema(connection)?;
     super::subscriptions::initialize_schema(connection)?;
@@ -1991,7 +2017,10 @@ pub(crate) fn preflight_existing_store(path: &Path) -> Result<()> {
 /// The tables, columns, keys, foreign keys, uniqueness constraints and named
 /// indexes are then checked exactly, so a database that merely carries a
 /// version row — or one whose primary key or unique authorization index is
-/// missing — is refused without writing a byte.
+/// missing — is refused without writing a byte. The non-unique indexes in
+/// [`INDEX_REFINEMENTS`] are the one softness: they arrive through the
+/// in-place upgrade [`StrategyStore::open`] runs after this check, so their
+/// absence does not make the file foreign.
 pub fn validate_published_core_layout(
     connection: &Connection,
     expected_meta_version: &str,
@@ -2023,10 +2052,20 @@ pub fn validate_published_core_layout(
         if !existing.contains(&table) && !required.contains(&table) {
             continue;
         }
-        sqlite_contract::validate_table(connection, &reference, &table, None)?;
+        sqlite_contract::validate_table(connection, &reference, &table, None, INDEX_REFINEMENTS)?;
     }
     Ok(())
 }
+
+/// Non-unique indexes added to the strategy layout after it was first
+/// published: [`StrategyStore::open`] applies them in place through
+/// `validate_current_schema`, so a store-managed file may or may not carry
+/// them when it is next opened. They are performance refinements only — a
+/// constraint index is write semantics and can never arrive this way.
+const INDEX_REFINEMENTS: &[&str] = &[
+    "strategy_commands_run_lease_idx",
+    "strategy_commands_run_idx",
+];
 
 fn run_is_terminal(status: StrategyRunStatus) -> bool {
     matches!(
@@ -2551,6 +2590,75 @@ mod tests {
         }
     }
 
+    /// Two actor branches entered together through one fork, so a single run
+    /// can hold two in-flight commands — the shape a partially acknowledged
+    /// cancellation leaves behind.
+    fn fork_workflow() -> WorkflowDefinition {
+        let actor = |id: &str| GraphState {
+            id: id.into(),
+            kind: GraphStateKind::Actor,
+            label: id.into(),
+            instruction: String::new(),
+            binding: Some("worker".into()),
+            runtime: None,
+            entry: None,
+            workset: None,
+            retry: RetryPolicy {
+                max_attempts: 1,
+                transient_only: true,
+            },
+        };
+        let terminal = |id: &str, kind: GraphStateKind| GraphState {
+            id: id.into(),
+            kind,
+            label: id.into(),
+            instruction: String::new(),
+            binding: None,
+            runtime: None,
+            entry: None,
+            workset: None,
+            retry: RetryPolicy::default(),
+        };
+        let edge = |id: &str, from: &str, to: &str, event: TransitionEvent| Transition {
+            id: id.into(),
+            from: from.into(),
+            to: to.into(),
+            event,
+            mode: TransitionMode::Flow,
+            guard: None,
+        };
+        WorkflowDefinition {
+            schema: crate::GENERIC_WORKFLOW_SCHEMA.into(),
+            metadata: WorkflowMetadata {
+                id: "test-fork".into(),
+                name: "Test Fork".into(),
+                version: "1".into(),
+                description: String::new(),
+            },
+            limits: WorkflowLimits::default(),
+            actor_slots: vec![ActorSlot::required_actor("worker", "Worker")],
+            runtimes: vec![],
+            worksets: vec![],
+            initial: "fork".into(),
+            states: vec![
+                terminal("fork", GraphStateKind::Fork),
+                actor("a"),
+                actor("b"),
+                terminal("join", GraphStateKind::Join),
+                terminal("done", GraphStateKind::Succeed),
+            ],
+            transitions: vec![
+                edge("fa", "fork", "a", TransitionEvent::Complete),
+                edge("fb", "fork", "b", TransitionEvent::Complete),
+                edge("as", "a", "join", TransitionEvent::Success),
+                edge("af", "a", "join", TransitionEvent::Failure),
+                edge("bs", "b", "join", TransitionEvent::Success),
+                edge("bf", "b", "join", TransitionEvent::Failure),
+                edge("jd", "join", "done", TransitionEvent::Complete),
+            ],
+        }
+    }
+
     #[test]
     fn open_rejects_a_foreign_meta_version() {
         let root =
@@ -2868,6 +2976,49 @@ mod tests {
         );
     }
 
+    /// A store-managed file written before a refinement index existed is
+    /// upgraded in place on `open`, never refused: the published-layout
+    /// check admits either side of a declared refinement, then
+    /// `validate_current_schema` applies it without touching rows. Any
+    /// other missing index remains a foreign shape.
+    #[test]
+    fn open_applies_refinement_indexes_to_existing_stores() {
+        let root = std::env::temp_dir().join(format!("acativa-strategy-index-{}", Uuid::new_v4()));
+        let store = StrategyStore::open(&root, &StoreDialect::generic()).unwrap();
+        let path = store.db_path().to_owned();
+        drop(store);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "DROP INDEX strategy_commands_run_lease_idx;
+                 DROP INDEX strategy_commands_run_idx;",
+            )
+            .unwrap();
+        drop(connection);
+        let reopened = StrategyStore::open(&root, &StoreDialect::generic()).unwrap();
+        let restored = reopened
+            .with_connection(|connection| {
+                Ok(connection.query_row(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE type='index' AND name IN
+                       ('strategy_commands_run_lease_idx', 'strategy_commands_run_idx')",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(restored, 2, "refinement indexes are applied on open");
+        drop(reopened);
+        // Tolerance is scoped to the declared refinements: a file missing a
+        // required index is still refused without a repair attempt.
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch("DROP INDEX strategy_commands_ready_idx;")
+            .unwrap();
+        drop(connection);
+        assert!(StrategyStore::open(&root, &StoreDialect::generic()).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn prune_removes_terminal_state_and_keeps_live_runs() {
         let store = StrategyStore::open_in_memory().unwrap();
@@ -2942,7 +3093,12 @@ mod tests {
             .unwrap();
         drop(connection);
 
-        for (keep_runs, keep_events) in [(PRUNE_KEEP_CEILING + 1, 1), (1, PRUNE_KEEP_CEILING + 1)] {
+        for (keep_runs, keep_events) in [
+            (PRUNE_KEEP_CEILING + 1, 1),
+            (1, PRUNE_KEEP_CEILING + 1),
+            // Zero retained runs would erase every settled record at once.
+            (0, 1),
+        ] {
             assert_eq!(
                 store
                     .prune(keep_runs, keep_events, false)
@@ -2982,6 +3138,167 @@ mod tests {
                 .is_some()
         );
         assert!(store.run(&live.run_id).is_ok());
+    }
+
+    /// A `CancelInDoubt` run is terminal but still owns unresolved positions:
+    /// its command rows are the only durable record that an external effect
+    /// may already have executed. Prune keeps such runs out of the doomed
+    /// set — like the usage ledger keeps unresolved reservations — so a late
+    /// provider result still has something to settle against and the
+    /// maintenance reader keeps reporting the blocker.
+    #[test]
+    fn prune_keeps_cancel_in_doubt_runs_settleable() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let revision = "5555555555555555555555555555555555555555555555555555555555555555";
+        let fork_revision = "6666666666666666666666666666666666666666666666666666666666666666";
+        store
+            .register_definition(revision, revision, &workflow(), 1, 1)
+            .unwrap();
+        store
+            .register_definition(fork_revision, fork_revision, &fork_workflow(), 1, 1)
+            .unwrap();
+        for rev in [revision, fork_revision] {
+            store
+                .update_binding(rev, "worker", "agent:test", "", "", None)
+                .unwrap();
+            let preview = store.authorization_preview(rev).unwrap();
+            store
+                .grant_authorization(rev, &preview.authorization_digest)
+                .unwrap();
+        }
+
+        // Two completed runs; the doomed one is older than the kept one.
+        let mut terminal = Vec::new();
+        for key in ["prune-doomed", "prune-kept"] {
+            let run = store
+                .start_run(revision, json!({}), key, None, None)
+                .unwrap();
+            let command = store
+                .claim_next_command(&run.run_id, "claimant", now_ms() + 60_000)
+                .unwrap()
+                .unwrap();
+            store
+                .apply_owned_event(
+                    &run.run_id,
+                    "claimant",
+                    ReducerEvent::CommandStarted {
+                        command_id: command.id.clone(),
+                        attempt_token: command.attempt_token.clone(),
+                    },
+                )
+                .unwrap();
+            let settled = store
+                .apply_owned_event(
+                    &run.run_id,
+                    "claimant",
+                    ReducerEvent::CommandSucceeded {
+                        command_id: command.id.clone(),
+                        attempt_token: command.attempt_token.clone(),
+                        output: json!({"key": key}),
+                    },
+                )
+                .unwrap();
+            assert_eq!(settled.status, StrategyRunStatus::Completed);
+            terminal.push(run.run_id.clone());
+        }
+
+        // The fork run holds two in-flight positions: one turns in-doubt,
+        // the other stays cancel-requested — so the run is terminal
+        // (CancelInDoubt) while still owning a live provider call.
+        let doubt = store
+            .start_run(fork_revision, json!({}), "prune-in-doubt", None, None)
+            .unwrap();
+        let mut claimed = Vec::new();
+        for _ in 0..2 {
+            claimed.push(
+                store
+                    .claim_next_command(&doubt.run_id, "claimant", now_ms() + 60_000)
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        for command in &claimed {
+            store
+                .apply_owned_event(
+                    &doubt.run_id,
+                    "claimant",
+                    ReducerEvent::CommandStarted {
+                        command_id: command.id.clone(),
+                        attempt_token: command.attempt_token.clone(),
+                    },
+                )
+                .unwrap();
+        }
+        store
+            .apply_event(&doubt.run_id, ReducerEvent::CancelRequested)
+            .unwrap();
+        store
+            .apply_owned_event(
+                &doubt.run_id,
+                "claimant",
+                ReducerEvent::CancellationUnknown {
+                    command_id: claimed[0].id.clone(),
+                    attempt_token: claimed[0].attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        let snapshot = store.run(&doubt.run_id).unwrap();
+        assert_eq!(snapshot.status, StrategyRunStatus::CancelInDoubt);
+        assert_eq!(
+            snapshot.commands[&claimed[0].id].status,
+            CommandStatus::InDoubt
+        );
+        assert_eq!(
+            snapshot.commands[&claimed[1].id].status,
+            CommandStatus::CancelRequested
+        );
+
+        // Ordering: the in-doubt run is the oldest terminal run, the doomed
+        // completed run next, the kept completed run newest.
+        let connection = Connection::open(store.db_path()).unwrap();
+        for (stamp, run_id) in [(1, &doubt.run_id), (2, &terminal[0]), (3, &terminal[1])] {
+            connection
+                .execute(
+                    "UPDATE strategy_runs SET updated_at=?2 WHERE run_id=?1",
+                    params![run_id, stamp],
+                )
+                .unwrap();
+        }
+        drop(connection);
+
+        let report = store.prune(1, 1, false).unwrap();
+        assert_eq!(report.runs_pruned, 1, "only the settled run is doomed");
+        assert!(store.run(&terminal[0]).is_err());
+        let surviving = store.run(&doubt.run_id).unwrap();
+        assert_eq!(surviving.status, StrategyRunStatus::CancelInDoubt);
+        assert_eq!(
+            surviving.commands[&claimed[1].id].status,
+            CommandStatus::CancelRequested,
+            "the blocker stays reported"
+        );
+
+        // The late provider result still settles: the surviving
+        // cancel-requested position acknowledges, while the in-doubt one
+        // keeps the run honest.
+        let resolved = store
+            .apply_owned_event(
+                &doubt.run_id,
+                "claimant",
+                ReducerEvent::CancellationAcknowledged {
+                    command_id: claimed[1].id.clone(),
+                    attempt_token: claimed[1].attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        assert_eq!(resolved.status, StrategyRunStatus::CancelInDoubt);
+        assert_eq!(
+            resolved.commands[&claimed[1].id].status,
+            CommandStatus::Cancelled
+        );
+        assert_eq!(
+            resolved.commands[&claimed[0].id].status,
+            CommandStatus::InDoubt
+        );
     }
 
     #[test]

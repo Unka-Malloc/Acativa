@@ -213,11 +213,16 @@ transaction on whatever cadence the host's storage budget allows — after each
 batch of runs reaches a terminal state, or on a daily schedule for a busy
 store:
 
-- `keepTerminalRuns` is the number of newest terminal runs retained, ordered
-  by last update. Older terminal runs are deleted and their command rows,
-  event log and receipts leave through the declared cascades; transition
-  intents of deleted runs are dropped, and ephemeral definitions no run still
-  references are removed with their bindings and authorizations.
+- `keepTerminalRuns` is the nonzero number of newest terminal runs retained,
+  ordered by last update. Older terminal runs are deleted and their command
+  rows, event log and receipts leave through the declared cascades;
+  transition intents of deleted runs are dropped, and ephemeral definitions
+  no run still references are removed with their bindings and
+  authorizations. A terminal run is never doomed while it still owns a
+  `claimed`, `running`, `cancel-requested` or `in-doubt` command — a
+  `CancelInDoubt` run's command row is the only durable record that an
+  external effect may already have executed, and it stays until every
+  position resolves so a late provider result can still settle.
 - `keepEventsPerRun` caps each retained terminal run's event log at its newest
   entries. Both keep values are validated against a fixed ceiling of 8192 and
   refuse with `strategy_prune_bounds_invalid`, so a configuration mistake
