@@ -6,10 +6,11 @@ engine = "release-engine"
 version = "0.1.0"
 
 [source]
-templates = "sha256:b2a4e4aa88121b0b6d5dea06c7fcbce7f00080de97580c407c9a90d2ee4db580"
+templates = "sha256:34b18579a9096e71beee3b7419e3c8c63b1b6fafa660a39ba7bb36d8507e39d0"
 declaration = "sha256:d5490f0f36461329626f467e6ec896261392bc70a82a21c99121c5fa19975be2"
 
 [outputs]
-".github/workflows/verify.yml" = "sha256:bb5b4a9a0b1bdd69d7b718201c6f55a65dfbb435fc57dcb7fc6a0858583dc3f2"
-".github/workflows/publish.yml" = "sha256:c8e9071ceb680202332f811d603cfb9e4512f3d313f0abda688103c4e93c9de2"
-".github/release.py" = "sha256:32c93fdde4751d4c9822df9e2511ebd4b8bf227c2c3373cbc7b5f8477da4c9b4"
+".github/workflows/verify.yml" = "sha256:1eff77524881f1bd2955297ceaa546e44ca4aca232cb7215a62d8e583b92fd12"
+".github/workflows/publish.yml" = "sha256:378a300986aefab59013ea96245f081aa53e1b96d0540f6266acc0b52eb33939"
+".github/workflows/ci.yml" = "sha256:ab51acaafc4a18b41a350a7f7e49fee3cdc3cddad98141c97aa882e9b3f9e921"
+".github/release.py" = "sha256:91091849eb2102aaf67f1a322333204f5113fc5ed8f4b48883387c610d53b2d6"
