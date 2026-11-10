@@ -1,6 +1,6 @@
 # Private runtime service
 
-Updated: 2026-11-01
+Updated: 2026-11-05
 
 ## Boundary
 
@@ -299,3 +299,12 @@ cargo test -p acativa --test runtime_protocol wire_admission_authorization_compl
 It starts the real local CLI on disposable synthetic storage and exercises
 admission, claiming, authorization, durable completion and restart. It does
 not run an Agent or provider, and closes its CLI children when finished.
+
+## Current receipt limitation
+
+The current store retains one immutable opaque receipt per attempt. Recording an
+in-doubt or cancellation-unknown receipt consumes that same receipt key. A later
+completion carrying a different receipt is refused with
+`strategy_receipt_conflict`; reusing the original receipt does not replace its
+payload. Consumers must not treat a retained uncertain payload as a new final
+business result merely because the run subsequently becomes terminal.

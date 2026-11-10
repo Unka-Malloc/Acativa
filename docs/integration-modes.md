@@ -1,6 +1,11 @@
 # Integration modes
 
-Updated: 2026-10-31
+Updated: 2026-11-05
+
+The [portable decision SDK](../README.md#embeddable-decision-kernel-wasm) is a
+separate, narrower surface: Rust and Go execute the same WASM for dispatch,
+claim, recovery and settlement decisions. It does not replace the full
+native store/runtime modes below.
 
 Two ways to consume the acativa runtime, one semantics. A Rust host embeds
 the crate and owns the strategy store, ports and run lifecycle in-process; a
@@ -8,7 +13,7 @@ host in any other language spawns `acativa serve` and speaks
 `acativa.runtime.v1` — the same `StrategyStore`, claims, authorization
 checks and durable receipts apply on both paths.
 
-## SDK — embed the crate
+## Native library — embed the crate
 
 ```toml
 [dependencies]

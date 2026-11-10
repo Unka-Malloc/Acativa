@@ -279,19 +279,18 @@ pub fn claim_effect(
         return ClaimVerdict::IdentityConflict;
     }
     match existing {
-        None => {
-            if progress == EffectProgress::Settled {
-                return ClaimVerdict::AlreadySettled;
-            }
-            ClaimVerdict::Granted {
+        None => match progress {
+            EffectProgress::NeverStarted => ClaimVerdict::Granted {
                 lease: ClaimLease {
                     command_id: intent.command_id.clone(),
                     attempt_token: intent.attempt_token.clone(),
                     owner: owner.to_owned(),
                     lease_until_unix_ms,
                 },
-            }
-        }
+            },
+            EffectProgress::InFlight => ClaimVerdict::IdentityConflict,
+            EffectProgress::Settled => ClaimVerdict::AlreadySettled,
+        },
         Some(lease) => {
             if lease.attempt_identity() != intent.attempt_identity() {
                 return ClaimVerdict::IdentityConflict;
@@ -674,6 +673,21 @@ mod tests {
                 owner: "owner-a".into(),
                 lease_until_unix_ms: 2_000,
             }
+        );
+    }
+
+    #[test]
+    fn an_in_flight_effect_without_a_claim_is_not_reclaimed() {
+        assert_eq!(
+            claim_effect(
+                &intent(1, Some("grant-1")),
+                None,
+                EffectProgress::InFlight,
+                "owner-b",
+                5,
+                10,
+            ),
+            ClaimVerdict::IdentityConflict,
         );
     }
 

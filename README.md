@@ -99,3 +99,58 @@ suite pins plan-identity and lowering-semantics behavior.
 ## License
 
 AGPL-3.0-or-later. See [LICENSE](LICENSE).
+
+## Embeddable decision kernel (WASM)
+
+The `acativa` crate's `workflow` module is pure Rust with no native
+dependencies; building with `default-features = false` drops the `native`
+feature (runtime, store and util) and keeps only the pure decision surface.
+Two companion crates package that surface for embedding:
+
+- `acativa-wasm` — a `cdylib`/`rlib` that compiles the durable dispatch,
+  claim, recover and settle decisions to `wasm32-unknown-unknown`. It
+  exposes the `acativa.kernel.v1` envelope protocol (`describe`, `dispatch`,
+  `claim`, `recover`, `settle` only) plus a small `sb_*` buffer ABI.
+- `acativa-sdk` — a Rust host library (`Kernel::new`/`invoke`/`call`) that
+  embeds the artifact with `wasmi`. A Go host SDK lives under `sdk/go`
+  (`github.com/Unka-Malloc/Acativa/sdk/go`, built on `wazero`).
+
+The kernel performs no I/O of its own and has no WASI imports: the host
+reads the `.wasm` bytes once, instantiates it, and passes one JSON request
+per call. It is a pure decision surface — it is not a transaction or lease
+store, it does not execute effects, and it never retries on its own.
+
+Build the artifact and package the host SDK locally:
+
+```sh
+sh scripts/package-sdk.sh
+```
+
+This produces the kernel artifact at
+`target/wasm32-unknown-unknown/release/acativa_wasm.wasm` and the host SDK
+crate at `target/package/acativa-sdk-0.1.0.crate`.
+
+Rust host:
+
+```rust
+let wasm = std::fs::read("acativa_wasm.wasm")?;
+let mut kernel = acativa_sdk::Kernel::new(&wasm)?;
+let result = kernel.call("describe", serde_json::json!({}))?;
+```
+
+Go host:
+
+```go
+func describeKernel(ctx context.Context, path string) (json.RawMessage, error) {
+    wasm, err := os.ReadFile(path)
+    if err != nil {
+        return nil, err
+    }
+    kernel, err := acativa.New(ctx, wasm)
+    if err != nil {
+        return nil, err
+    }
+    defer kernel.Close(context.Background())
+    return kernel.Call(ctx, "describe", json.RawMessage(`{}`))
+}
+```
