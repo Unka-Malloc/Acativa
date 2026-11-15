@@ -1357,6 +1357,10 @@ impl StrategyStore {
         let now = now_ms();
         ensure!(lease_until_unix_ms > now, "strategy_lease_invalid");
         self.with_connection(|connection| {
+            // Take the write lock before reading the pending set. Selection,
+            // reduction, and the status update must be one serialized step:
+            // with a deferred transaction two workers on separate connections
+            // could both read the same pending command before either writes.
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let active: i64 = transaction.query_row(

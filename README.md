@@ -81,8 +81,10 @@ crates/acativa/src/
 ```
 
 Tests live in `crates/acativa/tests/` — the `causality` suite proves the
-state-machine invariants over all observable orderings and the `compile`
-suite pins plan-identity and lowering-semantics behavior.
+state-machine invariants over all observable orderings, the `compile` suite
+pins plan-identity and lowering-semantics behavior, and the `shared_store`
+and `concurrent_claim` suites pin durable receipt/recovery behavior and
+exclusive WAL claim semantics under multi-worker contention.
 
 ## Guarantees
 
