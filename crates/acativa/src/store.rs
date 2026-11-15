@@ -25,6 +25,7 @@ mod controlled;
 #[cfg(test)]
 mod dispatch_composition;
 mod queue;
+mod quota;
 mod receipts;
 pub mod routing;
 #[allow(clippy::module_inception)]
@@ -40,6 +41,7 @@ pub use commit::{CommittedTransition, TransitionDecorator, TransitionIntent, Tra
 pub use control::{ControlOperation, ControlScope, ControlledStore};
 pub use controlled::DurableControlledStore;
 pub use queue::{DurableQueue, DurableQueueLease, DurableQueueStats, QueueReplay, QueueStoreError};
+pub use quota::{ContextQuotaBlock, DEFAULT_CONTEXT_QUOTA_COOLDOWN_MS};
 pub use store::validate_published_core_layout;
 pub use store::{PRUNE_KEEP_CEILING, PruneReport, StoreDialect, StrategyStore, schema_sql};
 pub use subscriptions::DurableSubscriptionStore;

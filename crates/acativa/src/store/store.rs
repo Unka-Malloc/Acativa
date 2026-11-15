@@ -146,6 +146,9 @@ pub struct StrategyStore {
     /// observer disables the outbox explicitly through
     /// `suppress_transition_intents`.
     transition_intents: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The project-scoped cooldown a quota-blocked run arms for its
+    /// `context_id`; zero disables the durable gate.
+    quota_cooldown_ms: i64,
 }
 
 impl StrategyStore {
@@ -168,6 +171,7 @@ impl StrategyStore {
             open_flags: rusqlite::OpenFlags::default(),
             scratch_dir: None,
             transition_intents: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            quota_cooldown_ms: super::quota::DEFAULT_CONTEXT_QUOTA_COOLDOWN_MS,
         };
         store.with_connection(|connection| {
             if existed {
@@ -192,6 +196,11 @@ impl StrategyStore {
         let mut reference = Connection::open_in_memory()?;
         initialize_schema(&mut reference)?;
         for table in sqlite_contract::tables(&reference)? {
+            // The cooldown gate is created on demand by its owner, so a
+            // host-prepared database that predates it is still a valid input.
+            if table == super::quota::TABLE {
+                continue;
+            }
             sqlite_contract::validate_table(&connection, &reference, &table, None, &[])?;
         }
         Ok(Self {
@@ -200,6 +209,7 @@ impl StrategyStore {
             scratch_dir: None,
             transition_intents: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             open_flags: rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            quota_cooldown_ms: super::quota::DEFAULT_CONTEXT_QUOTA_COOLDOWN_MS,
         })
     }
 
@@ -224,6 +234,7 @@ impl StrategyStore {
             open_flags: rusqlite::OpenFlags::default(),
             transition_intents: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             scratch_dir: Some(std::sync::Arc::new(ScratchDir { path: root })),
+            quota_cooldown_ms: super::quota::DEFAULT_CONTEXT_QUOTA_COOLDOWN_MS,
         };
         store.with_connection(initialize_schema)?;
         file_security::harden_private_path(&store.db_path)?;
@@ -233,6 +244,43 @@ impl StrategyStore {
     /// The dialect this store was opened under.
     pub fn dialect(&self) -> &StoreDialect {
         &self.dialect
+    }
+
+    /// Configure the project-scoped cooldown armed when a run's quota is
+    /// exhausted. Zero disables the durable gate; the run still parks in
+    /// [`StrategyRunStatus::Blocked`], but the host owns any retry timing.
+    pub fn with_quota_cooldown_ms(mut self, cooldown_ms: i64) -> Self {
+        self.quota_cooldown_ms = cooldown_ms.max(0);
+        self
+    }
+
+    /// The project-scoped cooldown currently configured for this store.
+    pub fn quota_cooldown_ms(&self) -> i64 {
+        self.quota_cooldown_ms
+    }
+
+    /// The open quota cooldown for one host context at an explicit instant.
+    ///
+    /// The explicit clock keeps the read deterministic for a host that owns a
+    /// durable clock: a caller asks "is this project still suspended at the
+    /// instant I am about to dispatch?" rather than implicitly reading the
+    /// wall clock twice.
+    pub fn context_quota_block(
+        &self,
+        context_id: &str,
+        now_unix_ms: i64,
+    ) -> Result<Option<super::quota::ContextQuotaBlock>> {
+        validate_opaque_id(context_id, "strategy_context_id_invalid")?;
+        self.with_connection(|connection| {
+            super::quota::active_block(connection, Some(context_id), now_unix_ms)
+        })
+    }
+
+    /// Release a project's quota cooldown before it expires. Returns whether
+    /// an open record existed.
+    pub fn clear_context_quota_block(&self, context_id: &str) -> Result<bool> {
+        validate_opaque_id(context_id, "strategy_context_id_invalid")?;
+        self.with_connection(|connection| super::quota::clear(connection, context_id))
     }
 
     /// Stop persisting transition intents: a host on the direct event API
@@ -702,6 +750,16 @@ impl StrategyStore {
                 return Ok(snapshot);
             }
 
+            // A project whose quota cooldown is still open admits no new
+            // work. The gate is keyed by the host's context, so only that
+            // project waits: every other context keeps admitting.
+            if let Some(context_id) = context_id {
+                ensure!(
+                    super::quota::active_block(&transaction, Some(context_id), now_ms())?.is_none(),
+                    "strategy_context_quota_blocked"
+                );
+            }
+
             // Authorization, exact bindings, reduction, and insertion share
             // one write transaction. A concurrent revoke or binding update
             // therefore happens wholly before or wholly after this admission.
@@ -834,6 +892,10 @@ impl StrategyStore {
                 transaction.commit()?;
                 return Ok((snapshot, false));
             }
+            ensure!(
+                super::quota::active_block(&transaction, Some(context_id), now_ms())?.is_none(),
+                "strategy_context_quota_blocked"
+            );
 
             transaction.execute(
                 "INSERT INTO strategy_definitions(
@@ -1249,6 +1311,11 @@ impl StrategyStore {
                         now
                     ],
                 )?;
+                // A quota exhaustion parks this run *and* arms the project's
+                // durable cooldown gate in the same transaction, so a crash
+                // can never leave the run blocked without its project window
+                // (or a window without a durable reason).
+                super::quota::arm(&transaction, &output.snapshot, now, self.quota_cooldown_ms)?;
             }
             if let (Some((command_id, attempt_token)), Some(receipt)) =
                 (receipt_identity.as_ref(), receipt.as_ref())
@@ -1303,6 +1370,16 @@ impl StrategyStore {
                 return Ok(None);
             }
             let previous = load_run(&transaction, run_id)?;
+            // A project in its quota cooldown dispatches no new work, even
+            // when this run was admitted before the window opened. Returning
+            // no work (rather than an error) leaves the run live for the host
+            // to re-claim once the window closes.
+            if super::quota::active_block(&transaction, previous.context_id.as_deref(), now)?
+                .is_some()
+            {
+                transaction.commit()?;
+                return Ok(None);
+            }
             if !matches!(
                 previous.status,
                 StrategyRunStatus::Running
@@ -1862,6 +1939,7 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
     super::commit::initialize_schema(connection)?;
     super::controlled::initialize_schema(connection)?;
     super::receipts::initialize_schema(connection)?;
+    super::quota::initialize_schema(connection)?;
     Ok(())
 }
 
@@ -1988,6 +2066,7 @@ fn validate_current_schema(connection: &mut Connection) -> Result<()> {
     super::commit::initialize_schema(connection)?;
     super::controlled::initialize_schema(connection)?;
     super::receipts::initialize_schema(connection)?;
+    super::quota::initialize_schema(connection)?;
     Ok(())
 }
 
@@ -2787,6 +2866,178 @@ mod tests {
             )
             .unwrap();
         assert_eq!(run, replay);
+    }
+
+    /// The durable half of the Ready-vs-Blocked boundary: a quota-exhausted
+    /// run parks in `Blocked` and arms a cooldown for *its own* context only.
+    /// The suspended project refuses new admission and new claims; a sibling
+    /// project keeps admitting and claiming; the window closes on its own at
+    /// its deadline and an operator can release it early.
+    #[test]
+    fn quota_suspension_is_scoped_to_its_context_and_expires() {
+        let store = StrategyStore::open_in_memory()
+            .unwrap()
+            .with_quota_cooldown_ms(60_000);
+        let revision = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        store
+            .register_definition(revision, revision, &workflow(), 1, 1)
+            .unwrap();
+        store
+            .update_binding(revision, "worker", "agent:test", "", "", None)
+            .unwrap();
+        let preview = store.authorization_preview(revision).unwrap();
+        store
+            .grant_authorization(revision, &preview.authorization_digest)
+            .unwrap();
+
+        let suspended = store
+            .start_run(
+                revision,
+                json!({}),
+                "quota-suspended",
+                Some("project:a"),
+                None,
+            )
+            .unwrap();
+        let sibling = store
+            .start_run(
+                revision,
+                json!({}),
+                "quota-sibling",
+                Some("project:b"),
+                None,
+            )
+            .unwrap();
+        // A run admitted before the window opened is still not dispatchable
+        // while its project is suspended.
+        let suspended_sibling = store
+            .start_run(
+                revision,
+                json!({}),
+                "quota-suspended-sibling",
+                Some("project:a"),
+                None,
+            )
+            .unwrap();
+
+        let command = store
+            .claim_next_command(&suspended.run_id, "claimant", now_ms() + 60_000)
+            .unwrap()
+            .unwrap();
+        store
+            .apply_owned_event(
+                &suspended.run_id,
+                "claimant",
+                ReducerEvent::CommandStarted {
+                    command_id: command.id.clone(),
+                    attempt_token: command.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        let blocked = store
+            .apply_owned_event(
+                &suspended.run_id,
+                "claimant",
+                ReducerEvent::CommandFailed {
+                    command_id: command.id.clone(),
+                    attempt_token: command.attempt_token.clone(),
+                    class: FailureClass::Permanent,
+                    code: crate::QUOTA_EXHAUSTED_CODE.into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(blocked.status, StrategyRunStatus::Blocked);
+        assert_eq!(
+            blocked.diagnostic_code.as_deref(),
+            Some(crate::QUOTA_EXHAUSTED_CODE)
+        );
+
+        let now = now_ms();
+        let window = store
+            .context_quota_block("project:a", now)
+            .unwrap()
+            .expect("the suspended project has an open window");
+        assert_eq!(window.reason, crate::QUOTA_EXHAUSTED_CODE);
+        assert!(window.blocked_until_unix_ms > now);
+        assert!(
+            store
+                .context_quota_block("project:b", now)
+                .unwrap()
+                .is_none(),
+            "one project's quota window must not suspend another"
+        );
+        assert!(
+            store
+                .claim_next_command(&suspended_sibling.run_id, "claimant", now_ms() + 60_000)
+                .unwrap()
+                .is_none(),
+            "a run admitted before the window opened must not dispatch during it"
+        );
+
+        // The suspended project admits no new run while the window is open,
+        // but the sibling project still does, and its live run still claims.
+        let refused = store
+            .start_run(
+                revision,
+                json!({}),
+                "quota-retry-a",
+                Some("project:a"),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("strategy_context_quota_blocked"),
+            "unexpected refusal: {refused}"
+        );
+        let sibling_again = store
+            .start_run(
+                revision,
+                json!({}),
+                "quota-retry-b",
+                Some("project:b"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(sibling_again.context_id.as_deref(), Some("project:b"));
+        assert!(
+            store
+                .claim_next_command(&sibling.run_id, "claimant", now_ms() + 60_000)
+                .unwrap()
+                .is_some(),
+            "the unaffected project must keep dispatching"
+        );
+
+        // The window is a half-open interval: at its deadline it is closed.
+        assert!(
+            store
+                .context_quota_block("project:a", window.blocked_until_unix_ms)
+                .unwrap()
+                .is_none()
+        );
+
+        // An operator release reopens the project without waiting: the
+        // previously admitted run becomes claimable again and new admission
+        // is permitted.
+        assert!(store.clear_context_quota_block("project:a").unwrap());
+        assert!(
+            store
+                .claim_next_command(&suspended_sibling.run_id, "claimant", now_ms() + 60_000)
+                .unwrap()
+                .is_some(),
+            "releasing the window must resume the project's dispatch"
+        );
+        let reopened = store
+            .start_run(
+                revision,
+                json!({}),
+                "quota-reopened-a",
+                Some("project:a"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(reopened.context_id.as_deref(), Some("project:a"));
     }
 
     #[test]

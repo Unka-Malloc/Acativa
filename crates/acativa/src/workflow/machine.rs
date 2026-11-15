@@ -391,6 +391,17 @@ impl RunSnapshot {
                     && self.diagnostic_code.as_deref() == Some(CANCELLATION_OUTCOME_UNKNOWN))
         })
     }
+
+    /// Whether an unabsorbed quota exhaustion parked this run.
+    ///
+    /// This is the suspension path, distinct from the retry-ready path a
+    /// transient failure takes. The store arms the run's `context_id` cooldown
+    /// when this is true; a host reads the same predicate to explain why the
+    /// project is not dispatching.
+    pub fn quota_suspended(&self) -> bool {
+        self.status == StrategyRunStatus::Blocked
+            && self.diagnostic_code.as_deref() == Some(QUOTA_EXHAUSTED_CODE)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1864,6 +1875,21 @@ impl Machine<'_> {
             self.refresh_workset_status(state_id);
             return Ok(false);
         }
+        // A settled workset whose remaining failure is an unabsorbed quota
+        // exhaustion suspends the project exactly like an actor's: every
+        // sibling has settled, so no effect is stranded, and the run parks in
+        // `Blocked` instead of picking one item's failure edge.
+        let quota_exhausted = self.visit_commands(state_id, visit).any(|command| {
+            command.status == CommandStatus::Failed
+                && command.failure_class == Some(FailureClass::Permanent)
+                && command.failure_code.as_deref() == Some(QUOTA_EXHAUSTED_CODE)
+                && fallback_reason_base(self.workflow, &self.snapshot, command).is_none()
+        });
+        if quota_exhausted {
+            self.snapshot.status = StrategyRunStatus::Blocked;
+            self.snapshot.diagnostic_code = Some(QUOTA_EXHAUSTED_CODE.to_owned());
+            return Ok(true);
+        }
         let primary = self
             .visit_commands(state_id, visit)
             .filter(|command| command.status == CommandStatus::Failed)
@@ -2441,6 +2467,20 @@ impl Machine<'_> {
             }
             return Ok(());
         }
+        // A quota that no declared fallback could absorb suspends the project
+        // instead of consuming the run: the position is already `Failed`, but
+        // the run is `Blocked` (not `Failed`, not `Retryable`) until the
+        // host's project-scoped cooldown window opens. A declared failure edge
+        // is deliberately not taken here: the graph cannot decide that a
+        // provider quota has recovered.
+        if current.kind != CommandKind::WorksetItem
+            && class == FailureClass::Permanent
+            && code == QUOTA_EXHAUSTED_CODE
+        {
+            self.snapshot.status = StrategyRunStatus::Blocked;
+            self.snapshot.diagnostic_code = Some(code.to_owned());
+            return Ok(());
+        }
         if class == FailureClass::InDoubt {
             if current.kind == CommandKind::WorksetItem {
                 self.refresh_workset_status(&state_id);
@@ -2764,7 +2804,7 @@ fn retry_policy_allows(
     let Some(state) = workflow.state(&command.state_id) else {
         return false;
     };
-    if class == FailureClass::Permanent && code == "quota_exhausted" {
+    if class == FailureClass::Permanent && code == QUOTA_EXHAUSTED_CODE {
         return false;
     }
     let class_allowed = match class {
@@ -2809,6 +2849,17 @@ fn retry_policy_allows(
 /// store writes and hosts observe in `failure_code`, so it is declared once
 /// here rather than spelled out on each side of the boundary.
 pub const LEASE_EXPIRED_BEFORE_START_CODE: &str = "lease_expired_before_start";
+
+/// The quota-exhaustion failure code an actor effect reports when its project's
+/// provider quota cannot fund another attempt.
+///
+/// Quota exhaustion is neither transient nor a graph failure: the run cannot
+/// make progress until the project's cooldown window opens, so the machine
+/// parks it in [`StrategyRunStatus::Blocked`] instead of spending the retry
+/// budget or taking a bare failure edge. The store keys its cooldown gate by
+/// the run's host-supplied `context_id`, so one project's exhausted quota
+/// never stops another project's dispatch.
+pub const QUOTA_EXHAUSTED_CODE: &str = "quota_exhausted";
 
 /// The diagnostic a `CancelInDoubt` run carries while a position's
 /// outcome is unknowable: durable enough that a snapshot persisted
@@ -2887,7 +2938,7 @@ fn fallback_reason_base(
         .find(|slot| slot.id == slot_id)?;
     let reason = match (command.failure_class?, command.failure_code.as_deref()) {
         (FailureClass::Transient, _) => "transient-exhausted",
-        (FailureClass::Permanent, Some("quota_exhausted")) if slot.fallback.on_quota => "quota",
+        (FailureClass::Permanent, Some(QUOTA_EXHAUSTED_CODE)) if slot.fallback.on_quota => "quota",
         _ => return None,
     };
     let count = snapshot
@@ -3635,7 +3686,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_list_exhaustion_keeps_the_failed_run() {
+    fn fallback_list_exhaustion_keeps_the_run_quota_blocked() {
         let workflow = actor_loop();
         let mut empty = RunSnapshot::empty("run-1", "revision", "semantics");
         empty.slot_candidate_counts.insert("worker".into(), 1);
@@ -3648,11 +3699,15 @@ mod tests {
                 command_id: command.id.clone(),
                 attempt_token: command.attempt_token.clone(),
                 class: FailureClass::Permanent,
-                code: "quota_exhausted".into(),
+                code: QUOTA_EXHAUSTED_CODE.into(),
             },
         )
         .unwrap();
-        assert_eq!(failed.snapshot.status, StrategyRunStatus::Failed);
+        assert_eq!(failed.snapshot.status, StrategyRunStatus::Blocked);
+        assert_eq!(
+            failed.snapshot.diagnostic_code.as_deref(),
+            Some(QUOTA_EXHAUSTED_CODE)
+        );
         assert!(
             reduce(
                 &workflow,
@@ -3668,6 +3723,87 @@ mod tests {
                 },
             )
             .is_err()
+        );
+    }
+
+    /// The acceptance boundary for quota handling: a transient failure stays
+    /// on the retry-ready path (`Retryable`, and a retry is admitted), while an
+    /// unabsorbed quota exhaustion takes the suspension path (`Blocked`) and no
+    /// retry is admitted. The declared failure edge must not be taken in the
+    /// quota case: the graph cannot know that the provider quota recovered.
+    #[test]
+    fn quota_exhaustion_blocks_while_a_transient_failure_stays_ready_to_retry() {
+        let workflow = actor_loop();
+
+        let mut empty = RunSnapshot::empty("run-1", "revision", "semantics");
+        empty.slot_candidate_counts.insert("worker".into(), 1);
+        let started = reduce(&workflow, &empty, ReducerEvent::Start { input: json!({}) }).unwrap();
+        let command = started.emitted_commands[0].clone();
+        let transient = reduce(
+            &workflow,
+            &started.snapshot,
+            ReducerEvent::CommandFailed {
+                command_id: command.id.clone(),
+                attempt_token: command.attempt_token.clone(),
+                class: FailureClass::Transient,
+                code: "effect_temporarily_unavailable".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(transient.snapshot.status, StrategyRunStatus::Retryable);
+        assert_eq!(
+            transient.snapshot.commands[&command.id].status,
+            CommandStatus::Retryable
+        );
+        let retried = reduce(
+            &workflow,
+            &transient.snapshot,
+            ReducerEvent::RetryRequested {
+                command_id: command.id.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(retried.snapshot.status, StrategyRunStatus::Running);
+        assert_eq!(retried.emitted_commands[0].attempt, 2);
+
+        let mut empty = RunSnapshot::empty("run-2", "revision", "semantics");
+        empty.slot_candidate_counts.insert("worker".into(), 1);
+        let started = reduce(&workflow, &empty, ReducerEvent::Start { input: json!({}) }).unwrap();
+        let command = started.emitted_commands[0].clone();
+        let quota = reduce(
+            &workflow,
+            &started.snapshot,
+            ReducerEvent::CommandFailed {
+                command_id: command.id.clone(),
+                attempt_token: command.attempt_token.clone(),
+                class: FailureClass::Permanent,
+                code: QUOTA_EXHAUSTED_CODE.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(quota.snapshot.status, StrategyRunStatus::Blocked);
+        assert_eq!(
+            quota.snapshot.diagnostic_code.as_deref(),
+            Some(QUOTA_EXHAUSTED_CODE)
+        );
+        assert_eq!(
+            quota.snapshot.commands[&command.id].status,
+            CommandStatus::Failed
+        );
+        assert!(
+            !quota.snapshot.state_visits.contains_key("fail"),
+            "quota suspension must not take the graph's generic failure edge"
+        );
+        assert!(
+            reduce(
+                &workflow,
+                &quota.snapshot,
+                ReducerEvent::RetryRequested {
+                    command_id: command.id
+                },
+            )
+            .is_err(),
+            "a suspended quota position is not retry-ready"
         );
     }
 
