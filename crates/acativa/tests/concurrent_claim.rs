@@ -375,3 +375,44 @@ fn wal_default_multi_worker_claim_pool_never_double_claims_or_loses_work() {
         .expect("read journal mode after the race");
     assert_eq!(mode.to_lowercase(), "wal");
 }
+
+/// A claim that cannot make progress must report that without queueing for the
+/// write lock. Otherwise every idle worker in a pool competes with the
+/// settlements that free its capacity, and the busy timeout can turn a healthy
+/// pool into `SQLITE_BUSY`. Holding an unrelated write transaction open makes
+/// that distinction observable: the old path waits for the lock and fails, the
+/// preflight path answers from its read snapshot and returns no work.
+#[test]
+fn wal_claim_at_the_effect_ceiling_does_not_wait_for_an_unrelated_writer() {
+    let fixture = WalFixture::new();
+    install_workflow(&fixture.store);
+    let (run_id, _pending) = start_pool(&fixture.store, 16, "ceiling-probe");
+    for _ in 0..acativa::MAX_ACTIVE_EFFECTS {
+        assert!(
+            fixture
+                .store
+                .claim_next_command(&run_id, "ceiling-claimer", future_lease())
+                .expect("filling the engine ceiling must not fail")
+                .is_some(),
+            "the engine ceiling must admit every slot before the probe"
+        );
+    }
+
+    let holder = rusqlite::Connection::open(fixture.store.db_path()).expect("holder opens");
+    holder
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("holder takes an unrelated write lock");
+    let result = fixture
+        .store
+        .claim_next_command(&run_id, "late-claimer", future_lease());
+    holder
+        .execute_batch("ROLLBACK")
+        .expect("holder releases its write lock");
+
+    assert!(
+        result
+            .expect("a full ceiling is no work, not a storage error")
+            .is_none(),
+        "a claimant beyond the ceiling must not receive a command"
+    );
+}

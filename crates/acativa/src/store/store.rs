@@ -1357,6 +1357,13 @@ impl StrategyStore {
         let now = now_ms();
         ensure!(lease_until_unix_ms > now, "strategy_lease_invalid");
         self.with_connection(|connection| {
+            // A probe that can only report "no work" must not queue for the
+            // write lock: idle workers in a pool would otherwise starve the
+            // settlements that free capacity. The transaction below repeats
+            // every check, so this read is advisory.
+            if !claim_probe_has_work(connection, run_id, now)? {
+                return Ok(None);
+            }
             // Take the write lock before reading the pending set. Selection,
             // reduction, and the status update must be one serialized step:
             // with a deferred transaction two workers on separate connections
@@ -2159,6 +2166,77 @@ fn run_is_terminal(status: StrategyRunStatus) -> bool {
             | StrategyRunStatus::Blocked
             | StrategyRunStatus::CancelInDoubt
     )
+}
+
+/// Whether [`StrategyStore::claim_next_command`] has anything it could claim,
+/// read without taking a write lock.
+///
+/// A claim opens `BEGIN IMMEDIATE` before it can decide to return no work, so
+/// a pool with more workers than the engine-wide effect ceiling serializes its
+/// idle probes against the settlements that release capacity. Under that
+/// churn a live settlement can wait past the connection's `busy_timeout` and
+/// fail with `SQLITE_BUSY` even though the pool is healthy. The reads here
+/// never block behind a writer; the transaction in `claim_next_command`
+/// re-checks the same conditions, so a stale `true` costs one probe and a
+/// stale `false` only defers a claim to the caller's next poll.
+fn claim_probe_has_work(connection: &Connection, run_id: &str, now_unix_ms: i64) -> Result<bool> {
+    let run_exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM strategy_runs WHERE run_id=?1)",
+        params![run_id],
+        |row| row.get(0),
+    )?;
+    if !run_exists {
+        // An unknown run is an error, not "no work". Fall through so the
+        // transaction reports the canonical strategy_run_not_found instead of
+        // silently swallowing a caller's stale run id.
+        return Ok(true);
+    }
+    let active: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM strategy_commands
+         WHERE status IN ('claimed', 'running') AND lease_until>?1",
+        params![now_unix_ms],
+        |row| row.get(0),
+    )?;
+    if active >= crate::MAX_ACTIVE_EFFECTS as i64 {
+        return Ok(false);
+    }
+    let pending: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM strategy_commands
+         WHERE run_id=?1 AND status='pending' AND kind!='authorization')",
+        params![run_id],
+        |row| row.get(0),
+    )?;
+    if !pending {
+        return Ok(false);
+    }
+    // The run-level cap is caller-declared and may be lower than the engine
+    // ceiling, so probe it too. The compiled definition is what the write
+    // transaction loads; parsing its persisted JSON here avoids doing that
+    // work under the write lock just to discover the run is already full.
+    let workflow_json: Option<String> = connection
+        .query_row(
+            "SELECT definition.workflow_json
+             FROM strategy_runs run
+             JOIN strategy_definitions definition
+               ON definition.revision_digest = run.revision_digest
+             WHERE run.run_id=?1",
+            params![run_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(workflow_json) = workflow_json else {
+        // The run's definition is missing: let the write path report it as
+        // strategy_definition_not_found rather than pretending it is no work.
+        return Ok(true);
+    };
+    let workflow: WorkflowDefinition = serde_json::from_str(&workflow_json)?;
+    let run_active: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM strategy_commands
+         WHERE run_id=?1 AND status IN ('claimed', 'running') AND lease_until>?2",
+        params![run_id, now_unix_ms],
+        |row| row.get(0),
+    )?;
+    Ok(run_active < workflow.limits.max_parallelism as i64)
 }
 
 fn configure_connection(connection: &Connection) -> Result<()> {
@@ -4388,5 +4466,17 @@ mod tests {
         let pending = store.pending_transition_intents().unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].run_id, observed.run_id);
+    }
+
+    #[test]
+    fn a_claim_for_an_unknown_run_still_reports_not_found() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let error = store
+            .claim_next_command("run:unknown", "claimant", now_ms() + 60_000)
+            .expect_err("an unknown run must not be reported as no work");
+        assert!(
+            error.to_string().contains("strategy_run_not_found"),
+            "the preflight must not swallow a stale run id: {error}"
+        );
     }
 }
