@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 description = "Pure Acativa decision kernel for dispatch/claim/recover/settle, compiled to WebAssembly"
 publish = false
+# The golden replay reads the repository-level contract fixture, so it can
+# only run from the workspace, not from the packaged crate.
+exclude = ["tests/golden_vectors.rs"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
