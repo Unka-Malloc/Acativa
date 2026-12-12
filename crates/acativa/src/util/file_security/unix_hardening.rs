@@ -99,6 +99,9 @@ pub(super) fn ensure_metadata_matches_stat(
     metadata: &fs::Metadata,
     stat: &nix::sys::stat::FileStat,
 ) -> Result<()> {
+    // dev_t is u64 on Linux but i32 on macOS: the same conversion is
+    // infallible on one platform and required on the other.
+    #[allow(clippy::useless_conversion)]
     let stat_device =
         u64::try_from(stat.st_dev).map_err(|_| anyhow!("private append file device is invalid"))?;
     ensure!(
