@@ -160,7 +160,7 @@ fn compile_workflow(
 /// The lines are the host's persisted/wire vocabulary, exactly like
 /// [`crate::SchemaId`]: a version value names "a version of this line", and the
 /// line itself decides which recorded strings a host accepts as its own. A
-/// host that binds `licoup.workflow.compiler` cannot read, and must not be
+/// host that binds `example.workflow.compiler` cannot read, and must not be
 /// read by, a record that declares `acativa.workflow.compiler` — the wire
 /// forms differ on purpose.
 ///
