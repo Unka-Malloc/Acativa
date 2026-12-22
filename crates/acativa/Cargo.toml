@@ -1,6 +1,6 @@
 [package]
 name = "acativa"
-version = "0.2.1"
+version = "0.3.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -10,18 +10,37 @@ documentation = "https://docs.rs/acativa"
 keywords = ["workflow", "multi-agent", "state-machine", "collaboration", "runtime"]
 categories = ["data-structures", "rust-patterns"]
 
+[[bin]]
+name = "acativa"
+path = "src/bin/acativa.rs"
+required-features = ["native"]
+
+[[test]]
+name = "runtime_protocol"
+path = "tests/runtime_protocol.rs"
+required-features = ["native"]
+
+[[test]]
+name = "shared_store"
+path = "tests/shared_store.rs"
+required-features = ["native"]
+
+[features]
+default = ["native"]
+native = ["dep:flate2", "dep:rusqlite", "dep:uuid", "dep:zip", "dep:nix"]
+
 [dependencies]
 anyhow = "1.0"
-flate2 = "1.0"
-rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"] }
+flate2 = { version = "1.0", optional = true }
+rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2.0"
-uuid = { version = "1.11", features = ["v4", "serde"] }
-zip = { version = "9.0.3", default-features = false, features = ["deflate"] }
+uuid = { version = "1.11", features = ["v4", "serde"], optional = true }
+zip = { version = "9.0.3", default-features = false, features = ["deflate"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # Private-path hardening and no-follow archive extraction open descriptors and
 # apply modes directly; the fs/user feature set matches the source workspace.
-nix = { version = "0.27", default-features = false, features = ["fs", "user"] }
+nix = { version = "0.27", default-features = false, features = ["fs", "user"], optional = true }

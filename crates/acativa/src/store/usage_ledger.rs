@@ -29,8 +29,10 @@ pub const WORKFLOW_LEDGER_MAX_RUNS: usize = 256;
 /// Terminal reservation rows (`settled`/`released`) are kept for idempotent
 /// replay and reporting, then bounded — replaying against a row beyond this
 /// window reports `usage_ledger_reservation_not_found`, which is the retention
-/// contract, not data loss. Reservations leave with their run when the run
-/// window prunes it; a held reservation whose work is gone releases its hold.
+/// contract, not data loss. Terminal rows leave with their run when the run
+/// window prunes it; a reserved or unknown reservation is an unresolved
+/// provider call and stays held until it settles, so its hold and
+/// reconciliation record survive the run's prune.
 pub const WORKFLOW_LEDGER_MAX_TERMINAL_RESERVATIONS: usize = 512;
 /// Retention windows a host may narrow or widen through `retention` on the
 /// ledger calls. The ceiling stops a deployment from turning bounded history

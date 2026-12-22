@@ -14,8 +14,8 @@ use super::{
 use crate::util::file_security;
 use crate::util::sqlite_contract;
 use crate::{
-    CommandStatus, FailureClass, ReducerEvent, RunCommand, RunSnapshot, StrategyRunStatus,
-    WorkflowDefinition, compile_workflow, reduce,
+    CommandStatus, FailureClass, LEASE_EXPIRED_BEFORE_START_CODE, ReducerEvent, RunCommand,
+    RunSnapshot, StrategyRunStatus, WorkflowDefinition, compile_workflow, reduce,
 };
 
 const DATABASE_FILE: &str = "strategies.sqlite3";
@@ -24,6 +24,57 @@ const DATABASE_FILE: &str = "strategies.sqlite3";
 /// the engine owns no legacy layout, so any other value is a foreign or
 /// future database and is refused rather than repaired.
 const META_VERSION: &str = "1";
+
+/// The ceiling [`StrategyStore::prune`] keep bounds are validated against:
+/// retention stays bounded by contract, not by configuration accident.
+pub const PRUNE_KEEP_CEILING: u64 = 8_192;
+
+/// The per-terminal-run event-log prune shared by `prune_terminal_events`
+/// and [`StrategyStore::prune`]: rows older than the newest `?1` sequences
+/// of their terminal run go; everything at or above that watermark stays.
+const TERMINAL_EVENT_PRUNE_SQL: &str = "DELETE FROM strategy_run_events
+     WHERE run_id IN (SELECT run_id FROM strategy_runs WHERE terminal=1)
+       AND sequence < COALESCE(
+           (SELECT MIN(sequence) FROM (
+               SELECT sequence FROM strategy_run_events retained
+               WHERE retained.run_id = strategy_run_events.run_id
+               ORDER BY sequence DESC LIMIT ?1)),
+           9223372036854775807)";
+
+/// The doomed-run set [`StrategyStore::prune`] deletes: terminal runs beyond
+/// the newest `?1`-run window that own no command whose effect may still be
+/// in flight. `claimed`, `running`, `cancel-requested` and `in-doubt` rows
+/// are unresolved provider calls — like the usage ledger's reserved/unknown
+/// reservations they survive their run's prune, so a late result still has
+/// the durable record it settles against and the maintenance reader keeps
+/// reporting the blocker.
+const DOOMED_RUNS_SQL: &str = "SELECT run_id FROM strategy_runs
+     WHERE terminal=1
+       AND run_id NOT IN (
+           SELECT run_id FROM strategy_runs WHERE terminal=1
+           ORDER BY updated_at DESC, run_id ASC LIMIT ?1)
+       AND NOT EXISTS (
+           SELECT 1 FROM strategy_commands
+           WHERE strategy_commands.run_id = strategy_runs.run_id
+             AND status IN ('claimed', 'running', 'cancel-requested', 'in-doubt'))";
+
+/// What [`StrategyStore::prune`] removed, for the host's maintenance ledger.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PruneReport {
+    /// Terminal runs deleted, with their command rows, receipts and events.
+    pub runs_pruned: u64,
+    /// Event rows dropped from the terminal runs that were retained.
+    pub events_pruned: u64,
+    /// Receipts that left with the pruned runs.
+    pub receipts_pruned: u64,
+    /// Run-scoped ephemeral definitions left with no run, removed.
+    pub definitions_pruned: u64,
+    /// Transition intents deleted because their run no longer exists.
+    pub intents_pruned: u64,
+    /// Whether the file was checkpointed and vacuumed afterwards.
+    pub vacuumed: bool,
+}
 
 /// The host-bound identity of one strategy database.
 ///
@@ -84,6 +135,7 @@ impl Drop for ScratchDir {
 pub struct StrategyStore {
     db_path: PathBuf,
     dialect: StoreDialect,
+    open_flags: rusqlite::OpenFlags,
     /// Held only for its `Drop`: the private scratch directory of an
     /// in-memory store is removed when the last handle goes away.
     #[allow(dead_code)]
@@ -94,6 +146,9 @@ pub struct StrategyStore {
     /// observer disables the outbox explicitly through
     /// `suppress_transition_intents`.
     transition_intents: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The project-scoped cooldown a quota-blocked run arms for its
+    /// `context_id`; zero disables the durable gate.
+    quota_cooldown_ms: i64,
 }
 
 impl StrategyStore {
@@ -113,8 +168,10 @@ impl StrategyStore {
         let store = Self {
             db_path,
             dialect: dialect.clone(),
+            open_flags: rusqlite::OpenFlags::default(),
             scratch_dir: None,
             transition_intents: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            quota_cooldown_ms: super::quota::DEFAULT_CONTEXT_QUOTA_COOLDOWN_MS,
         };
         store.with_connection(|connection| {
             if existed {
@@ -125,6 +182,35 @@ impl StrategyStore {
         })?;
         file_security::harden_private_path(&store.db_path)?;
         Ok(store)
+    }
+
+    pub fn open_existing_database(path: &Path, dialect: &StoreDialect) -> Result<Self> {
+        let metadata = fs::symlink_metadata(path)?;
+        ensure!(
+            metadata.is_file() && !metadata.file_type().is_symlink(),
+            "unsupported_state_shape"
+        );
+        preflight_existing_store(path)?;
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut reference = Connection::open_in_memory()?;
+        initialize_schema(&mut reference)?;
+        for table in sqlite_contract::tables(&reference)? {
+            // The cooldown gate is created on demand by its owner, so a
+            // host-prepared database that predates it is still a valid input.
+            if table == super::quota::TABLE {
+                continue;
+            }
+            sqlite_contract::validate_table(&connection, &reference, &table, None, &[])?;
+        }
+        Ok(Self {
+            db_path: path.to_owned(),
+            dialect: dialect.clone(),
+            scratch_dir: None,
+            transition_intents: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            open_flags: rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            quota_cooldown_ms: super::quota::DEFAULT_CONTEXT_QUOTA_COOLDOWN_MS,
+        })
     }
 
     /// An in-memory store under this crate's generic dialect, for tests and
@@ -145,8 +231,10 @@ impl StrategyStore {
         let store = Self {
             db_path: root.join(DATABASE_FILE),
             dialect: dialect.clone(),
+            open_flags: rusqlite::OpenFlags::default(),
             transition_intents: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             scratch_dir: Some(std::sync::Arc::new(ScratchDir { path: root })),
+            quota_cooldown_ms: super::quota::DEFAULT_CONTEXT_QUOTA_COOLDOWN_MS,
         };
         store.with_connection(initialize_schema)?;
         file_security::harden_private_path(&store.db_path)?;
@@ -156,6 +244,43 @@ impl StrategyStore {
     /// The dialect this store was opened under.
     pub fn dialect(&self) -> &StoreDialect {
         &self.dialect
+    }
+
+    /// Configure the project-scoped cooldown armed when a run's quota is
+    /// exhausted. Zero disables the durable gate; the run still parks in
+    /// [`StrategyRunStatus::Blocked`], but the host owns any retry timing.
+    pub fn with_quota_cooldown_ms(mut self, cooldown_ms: i64) -> Self {
+        self.quota_cooldown_ms = cooldown_ms.max(0);
+        self
+    }
+
+    /// The project-scoped cooldown currently configured for this store.
+    pub fn quota_cooldown_ms(&self) -> i64 {
+        self.quota_cooldown_ms
+    }
+
+    /// The open quota cooldown for one host context at an explicit instant.
+    ///
+    /// The explicit clock keeps the read deterministic for a host that owns a
+    /// durable clock: a caller asks "is this project still suspended at the
+    /// instant I am about to dispatch?" rather than implicitly reading the
+    /// wall clock twice.
+    pub fn context_quota_block(
+        &self,
+        context_id: &str,
+        now_unix_ms: i64,
+    ) -> Result<Option<super::quota::ContextQuotaBlock>> {
+        validate_opaque_id(context_id, "strategy_context_id_invalid")?;
+        self.with_connection(|connection| {
+            super::quota::active_block(connection, Some(context_id), now_unix_ms)
+        })
+    }
+
+    /// Release a project's quota cooldown before it expires. Returns whether
+    /// an open record existed.
+    pub fn clear_context_quota_block(&self, context_id: &str) -> Result<bool> {
+        validate_opaque_id(context_id, "strategy_context_id_invalid")?;
+        self.with_connection(|connection| super::quota::clear(connection, context_id))
     }
 
     /// Stop persisting transition intents: a host on the direct event API
@@ -208,7 +333,7 @@ impl StrategyStore {
     where
         E: From<anyhow::Error>,
     {
-        let mut connection = Connection::open(&self.db_path)
+        let mut connection = Connection::open_with_flags(&self.db_path, self.open_flags)
             .map_err(|_| E::from(anyhow!("strategy_database_open_failed")))?;
         configure_connection(&connection).map_err(E::from)?;
         operation(&mut connection)
@@ -625,6 +750,16 @@ impl StrategyStore {
                 return Ok(snapshot);
             }
 
+            // A project whose quota cooldown is still open admits no new
+            // work. The gate is keyed by the host's context, so only that
+            // project waits: every other context keeps admitting.
+            if let Some(context_id) = context_id {
+                ensure!(
+                    super::quota::active_block(&transaction, Some(context_id), now_ms())?.is_none(),
+                    "strategy_context_quota_blocked"
+                );
+            }
+
             // Authorization, exact bindings, reduction, and insertion share
             // one write transaction. A concurrent revoke or binding update
             // therefore happens wholly before or wholly after this admission.
@@ -757,6 +892,10 @@ impl StrategyStore {
                 transaction.commit()?;
                 return Ok((snapshot, false));
             }
+            ensure!(
+                super::quota::active_block(&transaction, Some(context_id), now_ms())?.is_none(),
+                "strategy_context_quota_blocked"
+            );
 
             transaction.execute(
                 "INSERT INTO strategy_definitions(
@@ -929,19 +1068,103 @@ impl StrategyStore {
         self.with_connection(|connection| {
             let keep = keep_per_run.min(i64::MAX as u64) as i64;
             connection
-                .execute(
-                    "DELETE FROM strategy_run_events
-                     WHERE run_id IN (SELECT run_id FROM strategy_runs WHERE terminal=1)
-                       AND sequence < COALESCE(
-                           (SELECT MIN(sequence) FROM (
-                               SELECT sequence FROM strategy_run_events retained
-                               WHERE retained.run_id = strategy_run_events.run_id
-                               ORDER BY sequence DESC LIMIT ?1)),
-                           9223372036854775807)",
-                    params![keep],
-                )
+                .execute(TERMINAL_EVENT_PRUNE_SQL, params![keep])
                 .map(|deleted| deleted as u64)
                 .map_err(Into::into)
+        })
+    }
+
+    /// Bound retained strategy state in one transaction: drop terminal runs
+    /// beyond the newest `keep_terminal_runs`, cap every remaining terminal
+    /// run's event log at `keep_events_per_run`, and reclaim the file with a
+    /// checkpoint and `VACUUM` when `vacuum` is set.
+    ///
+    /// Command rows, receipts and the event log leave with their run through
+    /// the declared cascades. A terminal run is never doomed while it still
+    /// owns a `claimed`, `running`, `cancel-requested` or `in-doubt`
+    /// command: that row is the only durable record that an external effect
+    /// may already have executed, and deleting it would strand a late
+    /// provider result as `strategy_run_not_found` — a `CancelInDoubt` run
+    /// stays until every position resolves. Transition intents name their
+    /// run without a foreign key, so intents whose run no longer exists are
+    /// deleted explicitly; pending intents of retained runs stay — they are
+    /// unacknowledged deliveries, not history. Ephemeral definitions are
+    /// run-scoped internals: one left with no run at all is removed with its
+    /// bindings and authorizations, while the host's imported catalog is
+    /// never touched. Non-terminal runs and their history are never pruned —
+    /// a live run's audit trail is still load-bearing.
+    ///
+    /// The host calls this on whatever cadence its storage budget allows;
+    /// the keep bounds are validated against [`PRUNE_KEEP_CEILING`] so a
+    /// configuration mistake cannot turn pruning into unbounded retention,
+    /// and `keep_terminal_runs` must be nonzero so a prune can never erase
+    /// every settled record at once.
+    pub fn prune(
+        &self,
+        keep_terminal_runs: u64,
+        keep_events_per_run: u64,
+        vacuum: bool,
+    ) -> Result<PruneReport> {
+        ensure!(
+            (1..=PRUNE_KEEP_CEILING).contains(&keep_terminal_runs)
+                && keep_events_per_run <= PRUNE_KEEP_CEILING,
+            "strategy_prune_bounds_invalid"
+        );
+        self.with_connection(|connection| {
+            let keep_runs = keep_terminal_runs.min(i64::MAX as u64) as i64;
+            let keep_events = keep_events_per_run.min(i64::MAX as u64) as i64;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let doomed = DOOMED_RUNS_SQL;
+            let receipts_pruned: i64 = transaction.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM strategy_command_receipts WHERE run_id IN ({doomed})"
+                ),
+                params![keep_runs],
+                |row| row.get(0),
+            )?;
+            let runs_pruned = transaction.execute(
+                &format!("DELETE FROM strategy_runs WHERE run_id IN ({doomed})"),
+                params![keep_runs],
+            )?;
+            let intents_pruned = transaction.execute(
+                "DELETE FROM workflow_transition_intents
+                 WHERE run_id NOT IN (SELECT run_id FROM strategy_runs)",
+                [],
+            )?;
+            let events_pruned =
+                transaction.execute(TERMINAL_EVENT_PRUNE_SQL, params![keep_events])?;
+            let definitions_pruned = match &self.dialect.ephemeral_definition_prefix {
+                Some(prefix) if !prefix.is_empty() => transaction.execute(
+                    "DELETE FROM strategy_definitions
+                     WHERE substr(definition_id, 1, ?1) = ?2
+                       AND NOT EXISTS (
+                         SELECT 1 FROM strategy_runs
+                         WHERE revision_digest = strategy_definitions.revision_digest)",
+                    params![prefix.len() as i64, prefix],
+                )?,
+                _ => 0,
+            };
+            transaction.commit()?;
+            if vacuum {
+                // Checkpointing is only meaningful when the host prepared the
+                // file for WAL; on any other journal mode it is skipped and
+                // `VACUUM` alone rebuilds the file.
+                let journal_mode: String =
+                    connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+                if journal_mode == "wal" {
+                    connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+                }
+                connection.execute_batch("VACUUM")?;
+            }
+            Ok(PruneReport {
+                runs_pruned: runs_pruned as u64,
+                events_pruned: events_pruned as u64,
+                receipts_pruned: receipts_pruned as u64,
+                definitions_pruned: definitions_pruned as u64,
+                intents_pruned: intents_pruned as u64,
+                vacuumed: vacuum,
+            })
         })
     }
 
@@ -973,6 +1196,43 @@ impl StrategyStore {
         }
     }
 
+    pub fn apply_owned_event_with_receipt(
+        &self,
+        run_id: &str,
+        claimant: &str,
+        event: ReducerEvent,
+        receipt: Value,
+    ) -> Result<RunSnapshot> {
+        let committed =
+            self.apply_event_inner_with_receipt(run_id, event, Some(claimant), Some(receipt))?;
+        match committed {
+            Some((_, after)) => Ok(after),
+            None => self.run(run_id),
+        }
+    }
+
+    pub fn command_receipt(
+        &self,
+        run_id: &str,
+        command_id: &str,
+        attempt_token: &str,
+    ) -> Result<Option<Value>> {
+        self.with_connection(|connection| {
+            super::receipts::lookup(connection, run_id, command_id, attempt_token)
+        })
+    }
+
+    pub fn next_claim_expiry(&self, run_id: &str) -> Result<Option<i64>> {
+        self.with_connection(|connection| {
+            Ok(connection.query_row(
+                "SELECT MIN(lease_until) FROM strategy_commands
+                 WHERE run_id=?1 AND status IN ('claimed', 'running') AND lease_until IS NOT NULL",
+                params![run_id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     pub(crate) fn apply_event_with_commit(
         &self,
         run_id: &str,
@@ -987,6 +1247,20 @@ impl StrategyStore {
         event: ReducerEvent,
         claimant: Option<&str>,
     ) -> Result<Option<(super::CommittedTransition, RunSnapshot)>> {
+        self.apply_event_inner_with_receipt(run_id, event, claimant, None)
+    }
+
+    fn apply_event_inner_with_receipt(
+        &self,
+        run_id: &str,
+        event: ReducerEvent,
+        claimant: Option<&str>,
+        receipt: Option<Value>,
+    ) -> Result<Option<(super::CommittedTransition, RunSnapshot)>> {
+        let receipt_identity = receipt
+            .as_ref()
+            .map(|_| super::receipts::event_identity(&event))
+            .transpose()?;
         if let Some(claimant) = claimant {
             validate_opaque_id(claimant, "strategy_claimant_invalid")?;
         }
@@ -998,6 +1272,23 @@ impl StrategyStore {
             let workflow = workflow_for_revision(&transaction, &previous.definition_digest)?;
             let compiled = compile_workflow(workflow, &self.dialect.workflow_schema)?;
             let output = reduce(&compiled, &previous, event.clone())?;
+            if let Some((command_id, attempt_token)) = receipt_identity.as_ref() {
+                let command = output
+                    .snapshot
+                    .commands
+                    .get(command_id)
+                    .ok_or_else(|| anyhow!("strategy_receipt_event_invalid"))?;
+                ensure!(
+                    command.attempt_token == *attempt_token
+                        && !matches!(
+                            command.status,
+                            CommandStatus::Pending
+                                | CommandStatus::Claimed
+                                | CommandStatus::Running
+                        ),
+                    "strategy_receipt_event_invalid"
+                );
+            }
             if output.applied {
                 let now = now_ms();
                 persist_event_and_commands(
@@ -1019,6 +1310,23 @@ impl StrategyStore {
                         i64::from(run_is_terminal(output.snapshot.status)),
                         now
                     ],
+                )?;
+                // A quota exhaustion parks this run *and* arms the project's
+                // durable cooldown gate in the same transaction, so a crash
+                // can never leave the run blocked without its project window
+                // (or a window without a durable reason).
+                super::quota::arm(&transaction, &output.snapshot, now, self.quota_cooldown_ms)?;
+            }
+            if let (Some((command_id, attempt_token)), Some(receipt)) =
+                (receipt_identity.as_ref(), receipt.as_ref())
+            {
+                super::receipts::persist(
+                    &transaction,
+                    run_id,
+                    command_id,
+                    attempt_token,
+                    receipt,
+                    output.applied,
                 )?;
             }
             transaction.commit()?;
@@ -1049,6 +1357,17 @@ impl StrategyStore {
         let now = now_ms();
         ensure!(lease_until_unix_ms > now, "strategy_lease_invalid");
         self.with_connection(|connection| {
+            // A probe that can only report "no work" must not queue for the
+            // write lock: idle workers in a pool would otherwise starve the
+            // settlements that free capacity. The transaction below repeats
+            // every check, so this read is advisory.
+            if !claim_probe_has_work(connection, run_id, now)? {
+                return Ok(None);
+            }
+            // Take the write lock before reading the pending set. Selection,
+            // reduction, and the status update must be one serialized step:
+            // with a deferred transaction two workers on separate connections
+            // could both read the same pending command before either writes.
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let active: i64 = transaction.query_row(
@@ -1062,6 +1381,16 @@ impl StrategyStore {
                 return Ok(None);
             }
             let previous = load_run(&transaction, run_id)?;
+            // A project in its quota cooldown dispatches no new work, even
+            // when this run was admitted before the window opened. Returning
+            // no work (rather than an error) leaves the run live for the host
+            // to re-claim once the window closes.
+            if super::quota::active_block(&transaction, previous.context_id.as_deref(), now)?
+                .is_some()
+            {
+                transaction.commit()?;
+                return Ok(None);
+            }
             if !matches!(
                 previous.status,
                 StrategyRunStatus::Running
@@ -1245,9 +1574,15 @@ impl StrategyStore {
     /// no abandoned-host path: an unexpired claim stays held by its recorded
     /// owner, so process exit is neither lease revocation nor authority to
     /// repeat an external effect. Only the persisted lease clock resolves a
-    /// claim, and only in one of two ways: a claim whose effect never started is
-    /// retried against the same attempt identity, while a claim whose effect was
-    /// already in flight stays in doubt and is never blindly repeated.
+    /// claim, and only in one of two ways: a claim whose effect never recorded
+    /// a start is settled as a transient failure and immediately retried
+    /// through the attempt lineage — a new command at the next attempt number
+    /// under a fresh identity and fencing token. The store cannot prove that
+    /// claim's effect was never dispatched, so the reclaim consumes the run's
+    /// attempt budget; a worker that keeps losing the start commit exhausts
+    /// `maxAttempts` and fails the run instead of reclaiming forever. A claim
+    /// whose effect was already in flight stays in doubt and is never blindly
+    /// repeated.
     pub fn recover_next_expired_command(&self, run_id: &str) -> Result<bool> {
         self.with_connection(|connection| {
             let transaction =
@@ -1291,7 +1626,9 @@ impl StrategyStore {
             let workflow = workflow_for_revision(&transaction, &previous.definition_digest)?;
             let compiled = compile_workflow(workflow, &self.dialect.workflow_schema)?;
             let (class, code) = match command.status {
-                CommandStatus::Claimed => (FailureClass::Transient, "lease_expired_before_start"),
+                CommandStatus::Claimed => {
+                    (FailureClass::Transient, LEASE_EXPIRED_BEFORE_START_CODE)
+                }
                 _ => (FailureClass::InDoubt, "effect_outcome_unknown"),
             };
             let failure_event = ReducerEvent::CommandFailed {
@@ -1567,12 +1904,53 @@ impl StrategyStore {
     }
 }
 
+pub fn schema_sql() -> Result<String> {
+    let mut reference = Connection::open_in_memory()?;
+    initialize_schema(&mut reference)?;
+    let mut sql = String::new();
+    let mut statement = reference.prepare(
+        "SELECT sql FROM sqlite_schema
+         WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+         ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 WHEN 'view' THEN 2 ELSE 3 END, name",
+    )?;
+    for ddl in statement.query_map([], |row| row.get::<_, String>(0))? {
+        sql.push_str(&ddl?);
+        sql.push_str(";\n");
+    }
+    for table in [
+        "strategy_meta",
+        "workflow_store_meta",
+        "workflow_queue_meta",
+    ] {
+        let mut statement = reference.prepare(&format!(
+            "SELECT quote(key), quote(value) FROM {table} ORDER BY key"
+        ))?;
+        for row in statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (key, value) = row?;
+            sql.push_str(&format!(
+                "INSERT INTO {table}(key,value) VALUES ({key},{value});\n"
+            ));
+        }
+    }
+    Ok(sql)
+}
+
 fn initialize_schema(connection: &mut Connection) -> Result<()> {
+    // WAL is chosen once, here, for databases this store itself creates.
+    // `journal_mode` is persisted in the file, not per connection, so no
+    // later connection ever reasserts it — a host-managed database opened
+    // through `open_existing_database` keeps whatever mode its owner
+    // prepared, with no `-wal`/`-shm` custody surprise it never opted into.
+    connection.execute_batch("PRAGMA journal_mode=WAL;")?;
     initialize_schema_through(connection)?;
     super::queue::initialize_schema(connection)?;
     super::subscriptions::initialize_schema(connection)?;
     super::commit::initialize_schema(connection)?;
     super::controlled::initialize_schema(connection)?;
+    super::receipts::initialize_schema(connection)?;
+    super::quota::initialize_schema(connection)?;
     Ok(())
 }
 
@@ -1658,7 +2036,11 @@ fn initialize_schema_through(connection: &mut Connection) -> Result<()> {
            ON strategy_commands(run_id, command_id)
            WHERE status='pending' AND kind!='authorization';
          CREATE INDEX IF NOT EXISTS strategy_commands_lease_idx
-           ON strategy_commands(lease_until) WHERE status IN ('claimed', 'running');",
+           ON strategy_commands(lease_until) WHERE status IN ('claimed', 'running');
+         CREATE INDEX IF NOT EXISTS strategy_commands_run_lease_idx
+           ON strategy_commands(run_id, lease_until) WHERE status IN ('claimed', 'running');
+         CREATE INDEX IF NOT EXISTS strategy_commands_run_idx
+           ON strategy_commands(run_id);",
     )?;
     connection.execute_batch(
         "CREATE INDEX IF NOT EXISTS strategy_runs_active_context_idx
@@ -1678,10 +2060,24 @@ fn validate_current_schema(connection: &mut Connection) -> Result<()> {
         version == META_VERSION,
         "strategy_schema_migration_required"
     );
+    // Index-only refinements are safe to apply in place on a file this store
+    // manages: `IF NOT EXISTS` upgrades an earlier layout without touching
+    // its rows, and the strict `open_existing_database` contract still owns
+    // host-prepared files. Every name here is declared in
+    // `INDEX_REFINEMENTS` so the published-layout check admits either side
+    // of the upgrade.
+    connection.execute_batch(
+        "CREATE INDEX IF NOT EXISTS strategy_commands_run_lease_idx
+           ON strategy_commands(run_id, lease_until) WHERE status IN ('claimed', 'running');
+         CREATE INDEX IF NOT EXISTS strategy_commands_run_idx
+           ON strategy_commands(run_id);",
+    )?;
     super::queue::initialize_schema(connection)?;
     super::subscriptions::initialize_schema(connection)?;
     super::commit::initialize_schema(connection)?;
     super::controlled::initialize_schema(connection)?;
+    super::receipts::initialize_schema(connection)?;
+    super::quota::initialize_schema(connection)?;
     Ok(())
 }
 
@@ -1711,7 +2107,10 @@ pub(crate) fn preflight_existing_store(path: &Path) -> Result<()> {
 /// The tables, columns, keys, foreign keys, uniqueness constraints and named
 /// indexes are then checked exactly, so a database that merely carries a
 /// version row — or one whose primary key or unique authorization index is
-/// missing — is refused without writing a byte.
+/// missing — is refused without writing a byte. The non-unique indexes in
+/// [`INDEX_REFINEMENTS`] are the one softness: they arrive through the
+/// in-place upgrade [`StrategyStore::open`] runs after this check, so their
+/// absence does not make the file foreign.
 pub fn validate_published_core_layout(
     connection: &Connection,
     expected_meta_version: &str,
@@ -1737,15 +2136,26 @@ pub fn validate_published_core_layout(
     super::subscriptions::initialize_schema(&reference)?;
     super::commit::initialize_schema(&reference)?;
     super::controlled::initialize_schema(&reference)?;
+    super::receipts::initialize_schema(&reference)?;
     let existing = sqlite_contract::tables(connection)?;
     for table in sqlite_contract::tables(&reference)? {
         if !existing.contains(&table) && !required.contains(&table) {
             continue;
         }
-        sqlite_contract::validate_table(connection, &reference, &table, None)?;
+        sqlite_contract::validate_table(connection, &reference, &table, None, INDEX_REFINEMENTS)?;
     }
     Ok(())
 }
+
+/// Non-unique indexes added to the strategy layout after it was first
+/// published: [`StrategyStore::open`] applies them in place through
+/// `validate_current_schema`, so a store-managed file may or may not carry
+/// them when it is next opened. They are performance refinements only — a
+/// constraint index is write semantics and can never arrive this way.
+const INDEX_REFINEMENTS: &[&str] = &[
+    "strategy_commands_run_lease_idx",
+    "strategy_commands_run_idx",
+];
 
 fn run_is_terminal(status: StrategyRunStatus) -> bool {
     matches!(
@@ -1758,10 +2168,85 @@ fn run_is_terminal(status: StrategyRunStatus) -> bool {
     )
 }
 
+/// Whether [`StrategyStore::claim_next_command`] has anything it could claim,
+/// read without taking a write lock.
+///
+/// A claim opens `BEGIN IMMEDIATE` before it can decide to return no work, so
+/// a pool with more workers than the engine-wide effect ceiling serializes its
+/// idle probes against the settlements that release capacity. Under that
+/// churn a live settlement can wait past the connection's `busy_timeout` and
+/// fail with `SQLITE_BUSY` even though the pool is healthy. The reads here
+/// never block behind a writer; the transaction in `claim_next_command`
+/// re-checks the same conditions, so a stale `true` costs one probe and a
+/// stale `false` only defers a claim to the caller's next poll.
+fn claim_probe_has_work(connection: &Connection, run_id: &str, now_unix_ms: i64) -> Result<bool> {
+    let run_exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM strategy_runs WHERE run_id=?1)",
+        params![run_id],
+        |row| row.get(0),
+    )?;
+    if !run_exists {
+        // An unknown run is an error, not "no work". Fall through so the
+        // transaction reports the canonical strategy_run_not_found instead of
+        // silently swallowing a caller's stale run id.
+        return Ok(true);
+    }
+    let active: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM strategy_commands
+         WHERE status IN ('claimed', 'running') AND lease_until>?1",
+        params![now_unix_ms],
+        |row| row.get(0),
+    )?;
+    if active >= crate::MAX_ACTIVE_EFFECTS as i64 {
+        return Ok(false);
+    }
+    let pending: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM strategy_commands
+         WHERE run_id=?1 AND status='pending' AND kind!='authorization')",
+        params![run_id],
+        |row| row.get(0),
+    )?;
+    if !pending {
+        return Ok(false);
+    }
+    // The run-level cap is caller-declared and may be lower than the engine
+    // ceiling, so probe it too. The compiled definition is what the write
+    // transaction loads; parsing its persisted JSON here avoids doing that
+    // work under the write lock just to discover the run is already full.
+    let workflow_json: Option<String> = connection
+        .query_row(
+            "SELECT definition.workflow_json
+             FROM strategy_runs run
+             JOIN strategy_definitions definition
+               ON definition.revision_digest = run.revision_digest
+             WHERE run.run_id=?1",
+            params![run_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(workflow_json) = workflow_json else {
+        // The run's definition is missing: let the write path report it as
+        // strategy_definition_not_found rather than pretending it is no work.
+        return Ok(true);
+    };
+    let workflow: WorkflowDefinition = serde_json::from_str(&workflow_json)?;
+    let run_active: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM strategy_commands
+         WHERE run_id=?1 AND status IN ('claimed', 'running') AND lease_until>?2",
+        params![run_id, now_unix_ms],
+        |row| row.get(0),
+    )?;
+    Ok(run_active < workflow.limits.max_parallelism as i64)
+}
+
 fn configure_connection(connection: &Connection) -> Result<()> {
+    // `journal_mode` is deliberately absent: it persists in the file, so a
+    // per-connection pragma would silently override the host's chosen mode
+    // on a database this store did not create. Files the store creates get
+    // WAL at initialization (see `initialize_schema`); host-supplied files
+    // keep the mode their owner prepared.
     connection.execute_batch(
         "PRAGMA foreign_keys=ON;
-         PRAGMA journal_mode=WAL;
          PRAGMA synchronous=FULL;
          PRAGMA busy_timeout=5000;",
     )?;
@@ -2035,13 +2520,14 @@ fn persist_event_and_commands(
             && before.commands.get(&command.id) != Some(command)
     }) {
         transaction.execute(
-            "UPDATE strategy_commands SET status=?2, command_json=?3, updated_at=?4
-             WHERE command_id=?1",
+            "UPDATE strategy_commands SET status=?2, command_json=?3, updated_at=?4,
+             attempt_token=?5 WHERE command_id=?1",
             params![
                 command.id,
                 enum_wire(command.status)?,
                 serde_json::to_string(command)?,
                 now,
+                command.attempt_token,
             ],
         )?;
     }
@@ -2265,6 +2751,75 @@ mod tests {
         }
     }
 
+    /// Two actor branches entered together through one fork, so a single run
+    /// can hold two in-flight commands — the shape a partially acknowledged
+    /// cancellation leaves behind.
+    fn fork_workflow() -> WorkflowDefinition {
+        let actor = |id: &str| GraphState {
+            id: id.into(),
+            kind: GraphStateKind::Actor,
+            label: id.into(),
+            instruction: String::new(),
+            binding: Some("worker".into()),
+            runtime: None,
+            entry: None,
+            workset: None,
+            retry: RetryPolicy {
+                max_attempts: 1,
+                transient_only: true,
+            },
+        };
+        let terminal = |id: &str, kind: GraphStateKind| GraphState {
+            id: id.into(),
+            kind,
+            label: id.into(),
+            instruction: String::new(),
+            binding: None,
+            runtime: None,
+            entry: None,
+            workset: None,
+            retry: RetryPolicy::default(),
+        };
+        let edge = |id: &str, from: &str, to: &str, event: TransitionEvent| Transition {
+            id: id.into(),
+            from: from.into(),
+            to: to.into(),
+            event,
+            mode: TransitionMode::Flow,
+            guard: None,
+        };
+        WorkflowDefinition {
+            schema: crate::GENERIC_WORKFLOW_SCHEMA.into(),
+            metadata: WorkflowMetadata {
+                id: "test-fork".into(),
+                name: "Test Fork".into(),
+                version: "1".into(),
+                description: String::new(),
+            },
+            limits: WorkflowLimits::default(),
+            actor_slots: vec![ActorSlot::required_actor("worker", "Worker")],
+            runtimes: vec![],
+            worksets: vec![],
+            initial: "fork".into(),
+            states: vec![
+                terminal("fork", GraphStateKind::Fork),
+                actor("a"),
+                actor("b"),
+                terminal("join", GraphStateKind::Join),
+                terminal("done", GraphStateKind::Succeed),
+            ],
+            transitions: vec![
+                edge("fa", "fork", "a", TransitionEvent::Complete),
+                edge("fb", "fork", "b", TransitionEvent::Complete),
+                edge("as", "a", "join", TransitionEvent::Success),
+                edge("af", "a", "join", TransitionEvent::Failure),
+                edge("bs", "b", "join", TransitionEvent::Success),
+                edge("bf", "b", "join", TransitionEvent::Failure),
+                edge("jd", "join", "done", TransitionEvent::Complete),
+            ],
+        }
+    }
+
     #[test]
     fn open_rejects_a_foreign_meta_version() {
         let root =
@@ -2393,6 +2948,178 @@ mod tests {
             )
             .unwrap();
         assert_eq!(run, replay);
+    }
+
+    /// The durable half of the Ready-vs-Blocked boundary: a quota-exhausted
+    /// run parks in `Blocked` and arms a cooldown for *its own* context only.
+    /// The suspended project refuses new admission and new claims; a sibling
+    /// project keeps admitting and claiming; the window closes on its own at
+    /// its deadline and an operator can release it early.
+    #[test]
+    fn quota_suspension_is_scoped_to_its_context_and_expires() {
+        let store = StrategyStore::open_in_memory()
+            .unwrap()
+            .with_quota_cooldown_ms(60_000);
+        let revision = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        store
+            .register_definition(revision, revision, &workflow(), 1, 1)
+            .unwrap();
+        store
+            .update_binding(revision, "worker", "agent:test", "", "", None)
+            .unwrap();
+        let preview = store.authorization_preview(revision).unwrap();
+        store
+            .grant_authorization(revision, &preview.authorization_digest)
+            .unwrap();
+
+        let suspended = store
+            .start_run(
+                revision,
+                json!({}),
+                "quota-suspended",
+                Some("project:a"),
+                None,
+            )
+            .unwrap();
+        let sibling = store
+            .start_run(
+                revision,
+                json!({}),
+                "quota-sibling",
+                Some("project:b"),
+                None,
+            )
+            .unwrap();
+        // A run admitted before the window opened is still not dispatchable
+        // while its project is suspended.
+        let suspended_sibling = store
+            .start_run(
+                revision,
+                json!({}),
+                "quota-suspended-sibling",
+                Some("project:a"),
+                None,
+            )
+            .unwrap();
+
+        let command = store
+            .claim_next_command(&suspended.run_id, "claimant", now_ms() + 60_000)
+            .unwrap()
+            .unwrap();
+        store
+            .apply_owned_event(
+                &suspended.run_id,
+                "claimant",
+                ReducerEvent::CommandStarted {
+                    command_id: command.id.clone(),
+                    attempt_token: command.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        let blocked = store
+            .apply_owned_event(
+                &suspended.run_id,
+                "claimant",
+                ReducerEvent::CommandFailed {
+                    command_id: command.id.clone(),
+                    attempt_token: command.attempt_token.clone(),
+                    class: FailureClass::Permanent,
+                    code: crate::QUOTA_EXHAUSTED_CODE.into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(blocked.status, StrategyRunStatus::Blocked);
+        assert_eq!(
+            blocked.diagnostic_code.as_deref(),
+            Some(crate::QUOTA_EXHAUSTED_CODE)
+        );
+
+        let now = now_ms();
+        let window = store
+            .context_quota_block("project:a", now)
+            .unwrap()
+            .expect("the suspended project has an open window");
+        assert_eq!(window.reason, crate::QUOTA_EXHAUSTED_CODE);
+        assert!(window.blocked_until_unix_ms > now);
+        assert!(
+            store
+                .context_quota_block("project:b", now)
+                .unwrap()
+                .is_none(),
+            "one project's quota window must not suspend another"
+        );
+        assert!(
+            store
+                .claim_next_command(&suspended_sibling.run_id, "claimant", now_ms() + 60_000)
+                .unwrap()
+                .is_none(),
+            "a run admitted before the window opened must not dispatch during it"
+        );
+
+        // The suspended project admits no new run while the window is open,
+        // but the sibling project still does, and its live run still claims.
+        let refused = store
+            .start_run(
+                revision,
+                json!({}),
+                "quota-retry-a",
+                Some("project:a"),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("strategy_context_quota_blocked"),
+            "unexpected refusal: {refused}"
+        );
+        let sibling_again = store
+            .start_run(
+                revision,
+                json!({}),
+                "quota-retry-b",
+                Some("project:b"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(sibling_again.context_id.as_deref(), Some("project:b"));
+        assert!(
+            store
+                .claim_next_command(&sibling.run_id, "claimant", now_ms() + 60_000)
+                .unwrap()
+                .is_some(),
+            "the unaffected project must keep dispatching"
+        );
+
+        // The window is a half-open interval: at its deadline it is closed.
+        assert!(
+            store
+                .context_quota_block("project:a", window.blocked_until_unix_ms)
+                .unwrap()
+                .is_none()
+        );
+
+        // An operator release reopens the project without waiting: the
+        // previously admitted run becomes claimable again and new admission
+        // is permitted.
+        assert!(store.clear_context_quota_block("project:a").unwrap());
+        assert!(
+            store
+                .claim_next_command(&suspended_sibling.run_id, "claimant", now_ms() + 60_000)
+                .unwrap()
+                .is_some(),
+            "releasing the window must resume the project's dispatch"
+        );
+        let reopened = store
+            .start_run(
+                revision,
+                json!({}),
+                "quota-reopened-a",
+                Some("project:a"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(reopened.context_id.as_deref(), Some("project:a"));
     }
 
     #[test]
@@ -2552,14 +3279,431 @@ mod tests {
                 .is_err()
         );
         let recovered = store.run(&run.run_id).unwrap();
+        // The expired attempt is settled, never reissued under the same
+        // identity: the reclaim consumed one attempt of the run's budget and
+        // retried through the lineage, so the replacement is a new command
+        // at the next attempt number under a fresh fencing token.
+        assert_eq!(recovered.commands.len(), 2);
         assert_eq!(
             recovered.commands[&claimed.id].status,
             CommandStatus::Cancelled
         );
+        let pending = recovered
+            .commands
+            .values()
+            .find(|command| command.status == CommandStatus::Pending)
+            .expect("the reclaim emitted the next attempt");
+        assert_ne!(pending.id, claimed.id);
+        assert_eq!(pending.attempt, claimed.attempt + 1);
+        assert_ne!(pending.attempt_token, claimed.attempt_token);
+        let reclaimed = store
+            .claim_next_command(&run.run_id, "new-claimant", now_ms() + 60_000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reclaimed.id, pending.id);
+        assert_eq!(reclaimed.attempt_token, pending.attempt_token);
         assert!(
-            recovered.commands.values().any(|command| {
-                command.attempt == 2 && command.status == CommandStatus::Pending
+            store
+                .renew_command_lease(&claimed.id, "claimant", now_ms() + 60_000)
+                .is_err()
+        );
+    }
+
+    /// A store-managed file written before a refinement index existed is
+    /// upgraded in place on `open`, never refused: the published-layout
+    /// check admits either side of a declared refinement, then
+    /// `validate_current_schema` applies it without touching rows. Any
+    /// other missing index remains a foreign shape.
+    #[test]
+    fn open_applies_refinement_indexes_to_existing_stores() {
+        let root = std::env::temp_dir().join(format!("acativa-strategy-index-{}", Uuid::new_v4()));
+        let store = StrategyStore::open(&root, &StoreDialect::generic()).unwrap();
+        let path = store.db_path().to_owned();
+        drop(store);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "DROP INDEX strategy_commands_run_lease_idx;
+                 DROP INDEX strategy_commands_run_idx;",
+            )
+            .unwrap();
+        drop(connection);
+        let reopened = StrategyStore::open(&root, &StoreDialect::generic()).unwrap();
+        let restored = reopened
+            .with_connection(|connection| {
+                Ok(connection.query_row(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE type='index' AND name IN
+                       ('strategy_commands_run_lease_idx', 'strategy_commands_run_idx')",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?)
             })
+            .unwrap();
+        assert_eq!(restored, 2, "refinement indexes are applied on open");
+        drop(reopened);
+        // Tolerance is scoped to the declared refinements: a file missing a
+        // required index is still refused without a repair attempt.
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch("DROP INDEX strategy_commands_ready_idx;")
+            .unwrap();
+        drop(connection);
+        assert!(StrategyStore::open(&root, &StoreDialect::generic()).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prune_removes_terminal_state_and_keeps_live_runs() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let revision = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        store
+            .register_definition(revision, revision, &workflow(), 1, 1)
+            .unwrap();
+        store
+            .update_binding(revision, "worker", "agent:test", "", "", None)
+            .unwrap();
+        let preview = store.authorization_preview(revision).unwrap();
+        let authorization = store
+            .grant_authorization(revision, &preview.authorization_digest)
+            .unwrap();
+
+        // Two terminal runs; each settled outcome leaves a durable receipt.
+        let mut terminal = Vec::new();
+        for key in ["prune-oldest", "prune-newest"] {
+            let run = store
+                .start_run(revision, json!({}), key, None, None)
+                .unwrap();
+            let command = store
+                .claim_next_command(&run.run_id, "claimant", now_ms() + 60_000)
+                .unwrap()
+                .unwrap();
+            store
+                .apply_owned_event(
+                    &run.run_id,
+                    "claimant",
+                    ReducerEvent::CommandStarted {
+                        command_id: command.id.clone(),
+                        attempt_token: command.attempt_token.clone(),
+                    },
+                )
+                .unwrap();
+            store
+                .authorize_effect(
+                    &run.run_id,
+                    &command.id,
+                    &command.attempt_token,
+                    &authorization.authorization_digest,
+                    "claimant",
+                    now_ms() + 60_000,
+                )
+                .unwrap();
+            let settled = store
+                .apply_owned_event_with_receipt(
+                    &run.run_id,
+                    "claimant",
+                    ReducerEvent::CommandSucceeded {
+                        command_id: command.id.clone(),
+                        attempt_token: command.attempt_token.clone(),
+                        output: json!({"key": key}),
+                    },
+                    json!({"receipt": key}),
+                )
+                .unwrap();
+            assert_eq!(settled.status, StrategyRunStatus::Completed);
+            terminal.push((run.run_id.clone(), command));
+        }
+        let live = store
+            .start_run(revision, json!({}), "prune-live", None, None)
+            .unwrap();
+
+        // Deterministic ordering: the first completed run is the oldest.
+        let connection = Connection::open(store.db_path()).unwrap();
+        connection
+            .execute(
+                "UPDATE strategy_runs SET updated_at=1 WHERE run_id=?1",
+                params![terminal[0].0],
+            )
+            .unwrap();
+        drop(connection);
+
+        for (keep_runs, keep_events) in [
+            (PRUNE_KEEP_CEILING + 1, 1),
+            (1, PRUNE_KEEP_CEILING + 1),
+            // Zero retained runs would erase every settled record at once.
+            (0, 1),
+        ] {
+            assert_eq!(
+                store
+                    .prune(keep_runs, keep_events, false)
+                    .unwrap_err()
+                    .to_string(),
+                "strategy_prune_bounds_invalid"
+            );
+        }
+        let report = store.prune(1, 1, true).unwrap();
+        assert_eq!(report.runs_pruned, 1);
+        assert_eq!(report.receipts_pruned, 1);
+        assert!(report.vacuumed);
+        assert!(store.run(&terminal[0].0).is_err());
+        assert!(
+            store
+                .command_receipt(
+                    &terminal[0].0,
+                    &terminal[0].1.id,
+                    &terminal[0].1.attempt_token
+                )
+                .unwrap()
+                .is_none(),
+            "a receipt leaves with its pruned run"
+        );
+        assert_eq!(
+            store.run(&terminal[1].0).unwrap().status,
+            StrategyRunStatus::Completed
+        );
+        assert!(
+            store
+                .command_receipt(
+                    &terminal[1].0,
+                    &terminal[1].1.id,
+                    &terminal[1].1.attempt_token
+                )
+                .unwrap()
+                .is_some()
+        );
+        assert!(store.run(&live.run_id).is_ok());
+    }
+
+    /// A `CancelInDoubt` run is terminal but still owns unresolved positions:
+    /// its command rows are the only durable record that an external effect
+    /// may already have executed. Prune keeps such runs out of the doomed
+    /// set — like the usage ledger keeps unresolved reservations — so a late
+    /// provider result still has something to settle against and the
+    /// maintenance reader keeps reporting the blocker.
+    #[test]
+    fn prune_keeps_cancel_in_doubt_runs_settleable() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let revision = "5555555555555555555555555555555555555555555555555555555555555555";
+        let fork_revision = "6666666666666666666666666666666666666666666666666666666666666666";
+        store
+            .register_definition(revision, revision, &workflow(), 1, 1)
+            .unwrap();
+        store
+            .register_definition(fork_revision, fork_revision, &fork_workflow(), 1, 1)
+            .unwrap();
+        for rev in [revision, fork_revision] {
+            store
+                .update_binding(rev, "worker", "agent:test", "", "", None)
+                .unwrap();
+            let preview = store.authorization_preview(rev).unwrap();
+            store
+                .grant_authorization(rev, &preview.authorization_digest)
+                .unwrap();
+        }
+
+        // Two completed runs; the doomed one is older than the kept one.
+        let mut terminal = Vec::new();
+        for key in ["prune-doomed", "prune-kept"] {
+            let run = store
+                .start_run(revision, json!({}), key, None, None)
+                .unwrap();
+            let command = store
+                .claim_next_command(&run.run_id, "claimant", now_ms() + 60_000)
+                .unwrap()
+                .unwrap();
+            store
+                .apply_owned_event(
+                    &run.run_id,
+                    "claimant",
+                    ReducerEvent::CommandStarted {
+                        command_id: command.id.clone(),
+                        attempt_token: command.attempt_token.clone(),
+                    },
+                )
+                .unwrap();
+            let settled = store
+                .apply_owned_event(
+                    &run.run_id,
+                    "claimant",
+                    ReducerEvent::CommandSucceeded {
+                        command_id: command.id.clone(),
+                        attempt_token: command.attempt_token.clone(),
+                        output: json!({"key": key}),
+                    },
+                )
+                .unwrap();
+            assert_eq!(settled.status, StrategyRunStatus::Completed);
+            terminal.push(run.run_id.clone());
+        }
+
+        // The fork run holds two in-flight positions: one turns in-doubt,
+        // the other stays cancel-requested — so the run is terminal
+        // (CancelInDoubt) while still owning a live provider call.
+        let doubt = store
+            .start_run(fork_revision, json!({}), "prune-in-doubt", None, None)
+            .unwrap();
+        let mut claimed = Vec::new();
+        for _ in 0..2 {
+            claimed.push(
+                store
+                    .claim_next_command(&doubt.run_id, "claimant", now_ms() + 60_000)
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        for command in &claimed {
+            store
+                .apply_owned_event(
+                    &doubt.run_id,
+                    "claimant",
+                    ReducerEvent::CommandStarted {
+                        command_id: command.id.clone(),
+                        attempt_token: command.attempt_token.clone(),
+                    },
+                )
+                .unwrap();
+        }
+        store
+            .apply_event(&doubt.run_id, ReducerEvent::CancelRequested)
+            .unwrap();
+        store
+            .apply_owned_event(
+                &doubt.run_id,
+                "claimant",
+                ReducerEvent::CancellationUnknown {
+                    command_id: claimed[0].id.clone(),
+                    attempt_token: claimed[0].attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        let snapshot = store.run(&doubt.run_id).unwrap();
+        assert_eq!(snapshot.status, StrategyRunStatus::CancelInDoubt);
+        assert_eq!(
+            snapshot.commands[&claimed[0].id].status,
+            CommandStatus::InDoubt
+        );
+        assert_eq!(
+            snapshot.commands[&claimed[1].id].status,
+            CommandStatus::CancelRequested
+        );
+
+        // Ordering: the in-doubt run is the oldest terminal run, the doomed
+        // completed run next, the kept completed run newest.
+        let connection = Connection::open(store.db_path()).unwrap();
+        for (stamp, run_id) in [(1, &doubt.run_id), (2, &terminal[0]), (3, &terminal[1])] {
+            connection
+                .execute(
+                    "UPDATE strategy_runs SET updated_at=?2 WHERE run_id=?1",
+                    params![run_id, stamp],
+                )
+                .unwrap();
+        }
+        drop(connection);
+
+        let report = store.prune(1, 1, false).unwrap();
+        assert_eq!(report.runs_pruned, 1, "only the settled run is doomed");
+        assert!(store.run(&terminal[0]).is_err());
+        let surviving = store.run(&doubt.run_id).unwrap();
+        assert_eq!(surviving.status, StrategyRunStatus::CancelInDoubt);
+        assert_eq!(
+            surviving.commands[&claimed[1].id].status,
+            CommandStatus::CancelRequested,
+            "the blocker stays reported"
+        );
+
+        // The late provider result still settles: the surviving
+        // cancel-requested position acknowledges, while the in-doubt one
+        // keeps the run honest.
+        let resolved = store
+            .apply_owned_event(
+                &doubt.run_id,
+                "claimant",
+                ReducerEvent::CancellationAcknowledged {
+                    command_id: claimed[1].id.clone(),
+                    attempt_token: claimed[1].attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        assert_eq!(resolved.status, StrategyRunStatus::CancelInDoubt);
+        assert_eq!(
+            resolved.commands[&claimed[1].id].status,
+            CommandStatus::Cancelled
+        );
+        assert_eq!(
+            resolved.commands[&claimed[0].id].status,
+            CommandStatus::InDoubt
+        );
+    }
+
+    #[test]
+    fn oversized_receipts_are_refused_before_any_commit() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let revision = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        store
+            .register_definition(revision, revision, &workflow(), 1, 1)
+            .unwrap();
+        store
+            .update_binding(revision, "worker", "agent:test", "", "", None)
+            .unwrap();
+        let preview = store.authorization_preview(revision).unwrap();
+        let authorization = store
+            .grant_authorization(revision, &preview.authorization_digest)
+            .unwrap();
+        let run = store
+            .start_run(revision, json!({}), "receipt-cap", None, None)
+            .unwrap();
+        let command = store
+            .claim_next_command(&run.run_id, "claimant", now_ms() + 60_000)
+            .unwrap()
+            .unwrap();
+        store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CommandStarted {
+                    command_id: command.id.clone(),
+                    attempt_token: command.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        store
+            .authorize_effect(
+                &run.run_id,
+                &command.id,
+                &command.attempt_token,
+                &authorization.authorization_digest,
+                "claimant",
+                now_ms() + 60_000,
+            )
+            .unwrap();
+        let oversized = json!({"blob": "x".repeat(64 * 1024)});
+        assert_eq!(
+            store
+                .apply_owned_event_with_receipt(
+                    &run.run_id,
+                    "claimant",
+                    ReducerEvent::CommandSucceeded {
+                        command_id: command.id.clone(),
+                        attempt_token: command.attempt_token.clone(),
+                        output: json!({}),
+                    },
+                    oversized,
+                )
+                .unwrap_err()
+                .to_string(),
+            "strategy_receipt_too_large"
+        );
+        // The refusal happened inside the transaction: no outcome and no
+        // receipt committed, so the attempt is still running.
+        let snapshot = store.run(&run.run_id).unwrap();
+        assert_eq!(
+            snapshot.commands[&command.id].status,
+            CommandStatus::Running
+        );
+        assert!(
+            store
+                .command_receipt(&run.run_id, &command.id, &command.attempt_token)
+                .unwrap()
+                .is_none()
         );
     }
 
@@ -2872,6 +4016,307 @@ mod tests {
         );
     }
 
+    /// The host's verified report on an in-doubt position settles it
+    /// through the ordinary callback events: the position lands on the
+    /// reported terminal and the cancelling run leaves `CancelInDoubt`
+    /// instead of waiting on an answer that may never arrive.
+    #[test]
+    fn a_verified_outcome_settles_an_in_doubt_position() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let revision = "7777777777777777777777777777777777777777777777777777777777777777";
+        store
+            .register_definition(revision, revision, &workflow(), 1, 1)
+            .unwrap();
+        store
+            .update_binding(revision, "worker", "agent:test", "", "", None)
+            .unwrap();
+        let preview = store.authorization_preview(revision).unwrap();
+        store
+            .grant_authorization(revision, &preview.authorization_digest)
+            .unwrap();
+        let run = store
+            .start_run(revision, json!({}), "settle-in-doubt", None, None)
+            .unwrap();
+        let claimed = store
+            .claim_next_command(&run.run_id, "claimant", now_ms() + 60_000)
+            .unwrap()
+            .unwrap();
+        store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CommandStarted {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        store
+            .apply_event(&run.run_id, ReducerEvent::CancelRequested)
+            .unwrap();
+        store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CancellationUnknown {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.run(&run.run_id).unwrap().status,
+            StrategyRunStatus::CancelInDoubt
+        );
+
+        // The host inspected the external effect and reports the verified
+        // failure: the position settles and the cancellation finalises.
+        let settled = store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CommandFailed {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                    class: FailureClass::Permanent,
+                    code: "verified_misfire".to_string(),
+                },
+            )
+            .unwrap();
+        assert_eq!(settled.commands[&claimed.id].status, CommandStatus::Failed);
+        assert_eq!(settled.status, StrategyRunStatus::Cancelled);
+
+        // The same verified-success report on an acknowledged position
+        // settles it as `Cancelled`, likewise releasing the run.
+        let run = store
+            .start_run(revision, json!({}), "settle-in-doubt-ack", None, None)
+            .unwrap();
+        let claimed = store
+            .claim_next_command(&run.run_id, "claimant", now_ms() + 60_000)
+            .unwrap()
+            .unwrap();
+        store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CommandStarted {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        store
+            .apply_event(&run.run_id, ReducerEvent::CancelRequested)
+            .unwrap();
+        store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CancellationUnknown {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        let settled = store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CancellationAcknowledged {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            settled.commands[&claimed.id].status,
+            CommandStatus::Cancelled
+        );
+        assert_eq!(settled.status, StrategyRunStatus::Cancelled);
+    }
+
+    /// An in-doubt position that did not come from a cancel resolves to
+    /// the verified outcome instead of holding the run forever: a
+    /// reported success drives the state machine onward like any other.
+    #[test]
+    fn a_verified_success_unblocks_a_natural_in_doubt() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let revision = "8888888888888888888888888888888888888888888888888888888888888888";
+        store
+            .register_definition(revision, revision, &workflow(), 1, 1)
+            .unwrap();
+        store
+            .update_binding(revision, "worker", "agent:test", "", "", None)
+            .unwrap();
+        let preview = store.authorization_preview(revision).unwrap();
+        store
+            .grant_authorization(revision, &preview.authorization_digest)
+            .unwrap();
+        let run = store
+            .start_run(revision, json!({}), "natural-in-doubt", None, None)
+            .unwrap();
+        let claimed = store
+            .claim_next_command(&run.run_id, "claimant", now_ms() + 60_000)
+            .unwrap()
+            .unwrap();
+        store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CommandStarted {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        let doubted = store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CommandFailed {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                    class: FailureClass::InDoubt,
+                    code: "effect_outcome_unknown".to_string(),
+                },
+            )
+            .unwrap();
+        assert_eq!(doubted.status, StrategyRunStatus::CancelInDoubt);
+        assert_eq!(doubted.commands[&claimed.id].status, CommandStatus::InDoubt);
+
+        // The host verified the effect did complete: the ordinary success
+        // report settles the position and drives the run to completion.
+        let settled = store
+            .apply_owned_event(
+                &run.run_id,
+                "claimant",
+                ReducerEvent::CommandSucceeded {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                    output: json!({"verified": true}),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            settled.commands[&claimed.id].status,
+            CommandStatus::Succeeded
+        );
+        assert_eq!(settled.status, StrategyRunStatus::Completed);
+    }
+
+    /// A run loses its retention exemption once its in-doubt positions
+    /// settle: with nothing in flight it is ordinary terminal history and
+    /// prunes by the same keep bound as every other finished run.
+    #[test]
+    fn a_settled_in_doubt_run_becomes_prunable() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let revision = "9999999999999999999999999999999999999999999999999999999999999999";
+        store
+            .register_definition(revision, revision, &workflow(), 1, 1)
+            .unwrap();
+        store
+            .update_binding(revision, "worker", "agent:test", "", "", None)
+            .unwrap();
+        let preview = store.authorization_preview(revision).unwrap();
+        store
+            .grant_authorization(revision, &preview.authorization_digest)
+            .unwrap();
+        let doubt = store
+            .start_run(revision, json!({}), "prune-settled-in-doubt", None, None)
+            .unwrap();
+        let claimed = store
+            .claim_next_command(&doubt.run_id, "claimant", now_ms() + 60_000)
+            .unwrap()
+            .unwrap();
+        store
+            .apply_owned_event(
+                &doubt.run_id,
+                "claimant",
+                ReducerEvent::CommandStarted {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        store
+            .apply_event(&doubt.run_id, ReducerEvent::CancelRequested)
+            .unwrap();
+        store
+            .apply_owned_event(
+                &doubt.run_id,
+                "claimant",
+                ReducerEvent::CancellationUnknown {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        let settled = store
+            .apply_owned_event(
+                &doubt.run_id,
+                "claimant",
+                ReducerEvent::CancellationAcknowledged {
+                    command_id: claimed.id.clone(),
+                    attempt_token: claimed.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        assert_eq!(settled.status, StrategyRunStatus::Cancelled);
+
+        let kept = store
+            .start_run(revision, json!({}), "prune-kept-terminal", None, None)
+            .unwrap();
+        let command = store
+            .claim_next_command(&kept.run_id, "claimant", now_ms() + 60_000)
+            .unwrap()
+            .unwrap();
+        store
+            .apply_owned_event(
+                &kept.run_id,
+                "claimant",
+                ReducerEvent::CommandStarted {
+                    command_id: command.id.clone(),
+                    attempt_token: command.attempt_token.clone(),
+                },
+            )
+            .unwrap();
+        store
+            .apply_owned_event(
+                &kept.run_id,
+                "claimant",
+                ReducerEvent::CommandSucceeded {
+                    command_id: command.id.clone(),
+                    attempt_token: command.attempt_token.clone(),
+                    output: json!({}),
+                },
+            )
+            .unwrap();
+
+        // The settled run is the older terminal row; the completed one is
+        // the newest and stays under keep_terminal_runs.
+        let connection = Connection::open(store.db_path()).unwrap();
+        for (stamp, run_id) in [(1, &doubt.run_id), (2, &kept.run_id)] {
+            connection
+                .execute(
+                    "UPDATE strategy_runs SET updated_at=?2 WHERE run_id=?1",
+                    params![run_id, stamp],
+                )
+                .unwrap();
+        }
+        drop(connection);
+
+        let report = store.prune(1, 1, false).unwrap();
+        assert_eq!(
+            report.runs_pruned, 1,
+            "the resolved run is ordinary history"
+        );
+        assert!(store.run(&doubt.run_id).is_err());
+        assert_eq!(
+            store.run(&kept.run_id).unwrap().status,
+            StrategyRunStatus::Completed
+        );
+    }
+
     /// The in-memory store's scratch file lives in a directory only this user
     /// can read and disappears with the last handle.
     #[test]
@@ -3021,5 +4466,17 @@ mod tests {
         let pending = store.pending_transition_intents().unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].run_id, observed.run_id);
+    }
+
+    #[test]
+    fn a_claim_for_an_unknown_run_still_reports_not_found() {
+        let store = StrategyStore::open_in_memory().unwrap();
+        let error = store
+            .claim_next_command("run:unknown", "claimant", now_ms() + 60_000)
+            .expect_err("an unknown run must not be reported as no work");
+        assert!(
+            error.to_string().contains("strategy_run_not_found"),
+            "the preflight must not swallow a stale run id: {error}"
+        );
     }
 }

@@ -327,9 +327,16 @@ pub enum StrategyRunStatus {
     RuntimeMissing,
     Running,
     Waiting,
+    /// The retry-ready path: the failed position may be retried under the
+    /// declared retry policy, and no project-wide gate is open.
     Retryable,
     CancelRequested,
     CancelInDoubt,
+    /// The suspension path: the run is parked because the graph cannot decide
+    /// to continue — an unabsorbed quota exhaustion, a declared `Blocked`
+    /// position, or a denied authorization. A quota exhaustion also arms the
+    /// store's project-scoped cooldown gate, so only that host context stops
+    /// admitting or claiming work.
     Blocked,
     Cancelled,
     Failed,

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/acativa"]
+members = ["crates/acativa", "crates/acativa-sdk", "crates/acativa-wasm"]
 
 [workspace.package]
 edition = "2024"

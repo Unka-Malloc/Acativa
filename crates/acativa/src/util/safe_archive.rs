@@ -304,6 +304,9 @@ impl ExtractionRoot {
     }
 
     fn create_file(&self, relative: &Path) -> Result<fs::File> {
+        // `leaf` feeds only the unix create-at branch; the no-descriptor
+        // branch below joins `relative` directly, so silence it there.
+        #[allow(unused_variables)]
         let leaf = relative
             .file_name()
             .ok_or_else(|| anyhow!("archive file entry has no file name"))?;

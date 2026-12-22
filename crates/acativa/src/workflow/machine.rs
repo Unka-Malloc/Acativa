@@ -328,6 +328,17 @@ pub struct RunSnapshot {
     pub commands: BTreeMap<String, RunCommand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic_code: Option<String>,
+    /// Whether a `CancelRequested` event reached this run. In-doubt
+    /// positions hold a cancelling run in `CancelInDoubt`; when the host
+    /// reports their verified outcome a cancelling run settles to
+    /// `Cancelled`, while the same report on an uncancelled run follows
+    /// the reported outcome instead. Snapshots persisted before the flag
+    /// existed carry no value, and [`RunSnapshot::cancellation_requested`]
+    /// reads their `CancelInDoubt` status with the cancellation diagnostic
+    /// as the same fact, so a settled position can never resume a graph
+    /// the run already abandoned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_requested: Option<bool>,
 }
 
 impl RunSnapshot {
@@ -359,10 +370,37 @@ impl RunSnapshot {
             context_id: None,
             run_binding: None,
             cwd: None,
+            cancel_requested: Some(false),
             pending_callbacks: Vec::new(),
             commands: BTreeMap::new(),
             diagnostic_code: None,
         }
+    }
+
+    /// Whether a cancel request reached this run. Snapshots persisted
+    /// before the flag existed carry no `cancelRequested`; their
+    /// `CancelRequested` status is itself proof, and a `CancelInDoubt`
+    /// status with the cancellation diagnostic is the same fact. The
+    /// reducer seals the inferred answer back into the flag on the way
+    /// in, so a settlement that rewrites the diagnostic can never change
+    /// it — a cancelled graph can never resume.
+    pub fn cancellation_requested(&self) -> bool {
+        self.cancel_requested.unwrap_or_else(|| {
+            self.status == StrategyRunStatus::CancelRequested
+                || (self.status == StrategyRunStatus::CancelInDoubt
+                    && self.diagnostic_code.as_deref() == Some(CANCELLATION_OUTCOME_UNKNOWN))
+        })
+    }
+
+    /// Whether an unabsorbed quota exhaustion parked this run.
+    ///
+    /// This is the suspension path, distinct from the retry-ready path a
+    /// transient failure takes. The store arms the run's `context_id` cooldown
+    /// when this is true; a host reads the same predicate to explain why the
+    /// project is not dispatching.
+    pub fn quota_suspended(&self) -> bool {
+        self.status == StrategyRunStatus::Blocked
+            && self.diagnostic_code.as_deref() == Some(QUOTA_EXHAUSTED_CODE)
     }
 }
 
@@ -494,6 +532,15 @@ pub fn reduce(
         previous.input_plan.input_adapter_version == INPUT_ADAPTER_VERSION,
         "strategy_input_adapter_mismatch"
     );
+    // A snapshot persisted before `cancelRequested` existed carries no flag:
+    // its status and diagnostic decide once, here, and the answer is sealed
+    // back into the snapshot so a settlement that rewrites the diagnostic
+    // mid-event can never flip a later consult — or leave the question
+    // open for the next event to answer differently.
+    if machine.snapshot.cancel_requested.is_none() {
+        let inferred = machine.snapshot.cancellation_requested();
+        machine.snapshot.cancel_requested = Some(inferred);
+    }
     machine.snapshot.sequence = machine
         .snapshot
         .sequence
@@ -1749,16 +1796,9 @@ impl Machine<'_> {
 
     fn visit_unsettled(&self, state_id: &str, visit: u64) -> bool {
         self.visit_commands(state_id, visit).any(|command| {
-            matches!(
-                command.status,
-                CommandStatus::Pending
-                    | CommandStatus::Claimed
-                    | CommandStatus::Running
-                    | CommandStatus::Retryable
-                    | CommandStatus::CancelRequested
-                    | CommandStatus::InDoubt
-            ) || (command.status == CommandStatus::Failed
-                && fallback_reason_base(self.workflow, &self.snapshot, command).is_some())
+            command_outcome_live(command.status)
+                || (command.status == CommandStatus::Failed
+                    && fallback_reason_base(self.workflow, &self.snapshot, command).is_some())
         })
     }
 
@@ -1834,6 +1874,21 @@ impl Machine<'_> {
         if self.visit_unsettled(state_id, visit) {
             self.refresh_workset_status(state_id);
             return Ok(false);
+        }
+        // A settled workset whose remaining failure is an unabsorbed quota
+        // exhaustion suspends the project exactly like an actor's: every
+        // sibling has settled, so no effect is stranded, and the run parks in
+        // `Blocked` instead of picking one item's failure edge.
+        let quota_exhausted = self.visit_commands(state_id, visit).any(|command| {
+            command.status == CommandStatus::Failed
+                && command.failure_class == Some(FailureClass::Permanent)
+                && command.failure_code.as_deref() == Some(QUOTA_EXHAUSTED_CODE)
+                && fallback_reason_base(self.workflow, &self.snapshot, command).is_none()
+        });
+        if quota_exhausted {
+            self.snapshot.status = StrategyRunStatus::Blocked;
+            self.snapshot.diagnostic_code = Some(QUOTA_EXHAUSTED_CODE.to_owned());
+            return Ok(true);
         }
         let primary = self
             .visit_commands(state_id, visit)
@@ -2100,6 +2155,14 @@ impl Machine<'_> {
         output: Value,
     ) -> Result<()> {
         let output_digest = sha256_hex(&serde_json::to_vec(&output)?);
+        // A report on an in-doubt position is the host asserting the
+        // outcome it verified externally: the command settles to the
+        // reported terminal instead of staying unreachable forever.
+        let was_in_doubt = self
+            .snapshot
+            .commands
+            .get(command_id)
+            .is_some_and(|command| command.status == CommandStatus::InDoubt);
         let (state_id, state_visit, binding_id, binding_ordinal, session_policy, duplicate) = {
             let command = self
                 .snapshot
@@ -2129,11 +2192,19 @@ impl Machine<'_> {
                 ensure!(
                     matches!(
                         command.status,
-                        CommandStatus::Pending | CommandStatus::Claimed | CommandStatus::Running
+                        CommandStatus::Pending
+                            | CommandStatus::Claimed
+                            | CommandStatus::Running
+                            | CommandStatus::InDoubt
                     ),
                     "strategy_callback_conflict"
                 );
                 command.output_digest = Some(output_digest);
+                // A position settled out of doubt carries no failure
+                // fields: a replayed report meets the idempotent path,
+                // not a stale doubt record.
+                command.failure_class = None;
+                command.failure_code = None;
                 (
                     command.state_id.clone(),
                     command.state_visit,
@@ -2150,6 +2221,13 @@ impl Machine<'_> {
         }
         self.set_command_status(command_id, CommandStatus::Succeeded);
         let own_writes = self.apply_shared_writes(command_id, &state_id, state_visit, &output)?;
+        if was_in_doubt && self.snapshot.cancellation_requested() {
+            // A run under cancellation keeps the verified outcome and its
+            // declared shared writes — the effect paid for is not lost —
+            // but never resumes the graph.
+            self.reconcile_in_doubt();
+            return Ok(());
+        }
         if session_policy != SessionPolicy::New
             && let (Some(binding_id), Some(session_id)) = (
                 binding_id,
@@ -2223,7 +2301,10 @@ impl Machine<'_> {
         }
         if matches!(
             current.status,
-            CommandStatus::Failed | CommandStatus::Retryable | CommandStatus::Cancelled
+            CommandStatus::Failed
+                | CommandStatus::Retryable
+                | CommandStatus::Cancelled
+                | CommandStatus::InDoubt
         ) && current.failure_class == Some(class)
             && current.failure_code.as_deref() == Some(code)
         {
@@ -2233,10 +2314,52 @@ impl Machine<'_> {
         ensure!(
             matches!(
                 current.status,
-                CommandStatus::Pending | CommandStatus::Claimed | CommandStatus::Running
+                CommandStatus::Pending
+                    | CommandStatus::Claimed
+                    | CommandStatus::Running
+                    | CommandStatus::InDoubt
             ),
             "strategy_callback_conflict"
         );
+        if current.status == CommandStatus::InDoubt {
+            // A verified report on an in-doubt position settles it: the
+            // attempt already ran its uncertain course, so no retry
+            // classification applies. Reporting `InDoubt` again is a
+            // no-op, not a settlement.
+            if class == FailureClass::InDoubt {
+                self.applied = false;
+                return Ok(());
+            }
+            let command = self
+                .snapshot
+                .commands
+                .get_mut(command_id)
+                .ok_or_else(|| anyhow!("strategy_callback_stale"))?;
+            command.failure_class = Some(class);
+            command.failure_code = Some(code.to_owned());
+            self.set_command_status(command_id, CommandStatus::Failed);
+            self.snapshot.diagnostic_code = Some(code.to_owned());
+            if self.snapshot.cancellation_requested() {
+                // A run under cancellation records the verified outcome
+                // but never resumes the graph.
+                self.reconcile_in_doubt();
+                return Ok(());
+            }
+            // An authorization position's first doubt already took its
+            // failure edge; every other kind takes the path the same
+            // report would have driven first-hand.
+            if current.kind != CommandKind::Authorization {
+                self.route_terminal_failure(command_id, class, code)?;
+            }
+            return Ok(());
+        }
+        // A lease that expired before its effect start was recorded
+        // (`lease_expired_before_start`) settles through this same path: the
+        // store cannot prove the claim's effect never ran, so the reclaim
+        // consumes one attempt of the run's budget and the retry path issues
+        // attempt N+1 under a fresh identity. A worker that keeps losing the
+        // start commit exhausts the budget and fails the run instead of
+        // reclaiming the same attempt forever.
         let retryable = retry_policy_allows(self.workflow, &current, class, code)
             && lineage_within_budget(
                 &self.snapshot,
@@ -2303,7 +2426,30 @@ impl Machine<'_> {
             }
             return Ok(());
         }
-        let has_other_final_workset_failure = command_kind == CommandKind::WorksetItem
+        self.route_terminal_failure(command_id, class, code)
+    }
+
+    /// A command whose failure outcome is final drives the run where the
+    /// graph declares: a failure a declared fallback can still absorb
+    /// waits for the issued fallback, a workset failure rolls the visit
+    /// up once its siblings settle, and any other takes the declared
+    /// failure edge — or the bare `Failed` status when the graph
+    /// declares none. The path is the one a first-hand report takes, so
+    /// a verified report on an in-doubt position lands identically.
+    fn route_terminal_failure(
+        &mut self,
+        command_id: &str,
+        class: FailureClass,
+        code: &str,
+    ) -> Result<()> {
+        let current = self
+            .snapshot
+            .commands
+            .get(command_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("strategy_callback_stale"))?;
+        let state_id = current.state_id.clone();
+        let has_other_final_workset_failure = current.kind == CommandKind::WorksetItem
             && self
                 .visit_commands(&state_id, current.state_visit)
                 .filter(|candidate| candidate.id != command_id)
@@ -2312,28 +2458,36 @@ impl Machine<'_> {
                         && fallback_reason_base(self.workflow, &self.snapshot, candidate).is_none()
                 });
         if !has_other_final_workset_failure
-            && self
-                .snapshot
-                .commands
-                .get(command_id)
-                .is_some_and(|command| {
-                    fallback_reason_base(self.workflow, &self.snapshot, command).is_some()
-                })
+            && fallback_reason_base(self.workflow, &self.snapshot, &current).is_some()
         {
-            if command_kind == CommandKind::WorksetItem {
+            if current.kind == CommandKind::WorksetItem {
                 self.refresh_workset_status(&state_id);
             } else {
                 self.snapshot.status = StrategyRunStatus::Running;
             }
             return Ok(());
         }
+        // A quota that no declared fallback could absorb suspends the project
+        // instead of consuming the run: the position is already `Failed`, but
+        // the run is `Blocked` (not `Failed`, not `Retryable`) until the
+        // host's project-scoped cooldown window opens. A declared failure edge
+        // is deliberately not taken here: the graph cannot decide that a
+        // provider quota has recovered.
+        if current.kind != CommandKind::WorksetItem
+            && class == FailureClass::Permanent
+            && code == QUOTA_EXHAUSTED_CODE
+        {
+            self.snapshot.status = StrategyRunStatus::Blocked;
+            self.snapshot.diagnostic_code = Some(code.to_owned());
+            return Ok(());
+        }
         if class == FailureClass::InDoubt {
-            if command_kind == CommandKind::WorksetItem {
+            if current.kind == CommandKind::WorksetItem {
                 self.refresh_workset_status(&state_id);
             } else {
                 self.snapshot.status = StrategyRunStatus::CancelInDoubt;
             }
-        } else if command_kind == CommandKind::WorksetItem {
+        } else if current.kind == CommandKind::WorksetItem {
             self.workset_failure_ready(&state_id)?;
         } else if let Some(transition) = self.workflow.select_transition(
             &state_id,
@@ -2434,6 +2588,7 @@ impl Machine<'_> {
             self.applied = false;
             return Ok(());
         }
+        self.snapshot.cancel_requested = Some(true);
         self.snapshot.pending_callbacks.clear();
         let mut in_flight = false;
         let mut in_doubt = false;
@@ -2460,7 +2615,7 @@ impl Machine<'_> {
             }
         }
         self.snapshot.status = if in_doubt {
-            self.snapshot.diagnostic_code = Some("cancellation_outcome_unknown".into());
+            self.snapshot.diagnostic_code = Some(CANCELLATION_OUTCOME_UNKNOWN.into());
             StrategyRunStatus::CancelInDoubt
         } else if in_flight {
             StrategyRunStatus::CancelRequested
@@ -2471,35 +2626,55 @@ impl Machine<'_> {
     }
 
     fn cancel_acknowledged(&mut self, command_id: &str, attempt_token: &str) -> Result<()> {
-        self.transition_command(
-            command_id,
-            attempt_token,
-            CommandStatus::CancelRequested,
-            CommandStatus::Cancelled,
-        )?;
-        if self.snapshot.commands.values().all(|command| {
-            !matches!(
-                command.status,
-                CommandStatus::Running | CommandStatus::CancelRequested
-            )
-        }) {
-            // Cancellation is final only when no position stays in doubt.
-            self.snapshot.status = if self
+        if let Some(command) = self.snapshot.commands.get(command_id)
+            && command.attempt_token == attempt_token
+            && command.status == CommandStatus::Cancelled
+            && command.failure_class.is_none()
+            && command.failure_code.is_none()
+        {
+            self.applied = false;
+            return Ok(());
+        }
+        {
+            let command = self
                 .snapshot
                 .commands
-                .values()
-                .any(|command| command.status == CommandStatus::InDoubt)
-            {
-                self.snapshot.diagnostic_code = Some("cancellation_outcome_unknown".into());
-                StrategyRunStatus::CancelInDoubt
-            } else {
-                StrategyRunStatus::Cancelled
-            };
+                .get_mut(command_id)
+                .ok_or_else(|| anyhow!("strategy_callback_stale"))?;
+            ensure!(
+                command.attempt_token == attempt_token,
+                "strategy_callback_stale"
+            );
+            // An acknowledgement also settles an in-doubt position: the
+            // host asserts the effect provably did not run.
+            ensure!(
+                matches!(
+                    command.status,
+                    CommandStatus::CancelRequested | CommandStatus::InDoubt
+                ),
+                "strategy_callback_conflict"
+            );
+            // The settled position carries no doubt fields: a replayed
+            // acknowledgement meets the idempotent fast path, not a
+            // stale failure record.
+            command.failure_class = None;
+            command.failure_code = None;
         }
+        self.set_command_status(command_id, CommandStatus::Cancelled);
+        self.reconcile_in_doubt();
         Ok(())
     }
 
     fn cancel_unknown(&mut self, command_id: &str, attempt_token: &str) -> Result<()> {
+        if let Some(command) = self.snapshot.commands.get(command_id)
+            && command.attempt_token == attempt_token
+            && command.status == CommandStatus::InDoubt
+            && command.failure_class.is_none()
+            && command.failure_code.is_none()
+        {
+            self.applied = false;
+            return Ok(());
+        }
         self.transition_command(
             command_id,
             attempt_token,
@@ -2507,8 +2682,35 @@ impl Machine<'_> {
             CommandStatus::InDoubt,
         )?;
         self.snapshot.status = StrategyRunStatus::CancelInDoubt;
-        self.snapshot.diagnostic_code = Some("cancellation_outcome_unknown".into());
+        self.snapshot.diagnostic_code = Some(CANCELLATION_OUTCOME_UNKNOWN.into());
         Ok(())
+    }
+
+    /// Once no position stays live a held run resolves: `Cancelled` when
+    /// a cancel was requested, `Failed` when the doubt itself was the
+    /// thing holding the run. Positions still awaiting an outcome —
+    /// pending, claimed, running, retryable, awaiting a cancel answer or
+    /// in doubt — hold the run exactly where it is, so a terminal status
+    /// never lands while a sibling effect may still be in flight. The
+    /// doubt diagnostic leaves with the last unresolved position.
+    fn reconcile_in_doubt(&mut self) {
+        if !matches!(
+            self.snapshot.status,
+            StrategyRunStatus::CancelInDoubt | StrategyRunStatus::CancelRequested
+        ) || self
+            .snapshot
+            .commands
+            .values()
+            .any(|command| command_outcome_live(command.status))
+        {
+            return;
+        }
+        self.snapshot.status = if self.snapshot.cancellation_requested() {
+            StrategyRunStatus::Cancelled
+        } else {
+            StrategyRunStatus::Failed
+        };
+        self.snapshot.diagnostic_code = None;
     }
 }
 
@@ -2602,7 +2804,7 @@ fn retry_policy_allows(
     let Some(state) = workflow.state(&command.state_id) else {
         return false;
     };
-    if class == FailureClass::Permanent && code == "quota_exhausted" {
+    if class == FailureClass::Permanent && code == QUOTA_EXHAUSTED_CODE {
         return false;
     }
     let class_allowed = match class {
@@ -2641,6 +2843,31 @@ fn retry_policy_allows(
     command.attempt < limit
 }
 
+/// The failure code the durable store emits for a claim whose lease expired
+/// before its effect start was recorded. The machine settles it like any
+/// other transient failure — the code is the durable recovery contract the
+/// store writes and hosts observe in `failure_code`, so it is declared once
+/// here rather than spelled out on each side of the boundary.
+pub const LEASE_EXPIRED_BEFORE_START_CODE: &str = "lease_expired_before_start";
+
+/// The quota-exhaustion failure code an actor effect reports when its project's
+/// provider quota cannot fund another attempt.
+///
+/// Quota exhaustion is neither transient nor a graph failure: the run cannot
+/// make progress until the project's cooldown window opens, so the machine
+/// parks it in [`StrategyRunStatus::Blocked`] instead of spending the retry
+/// budget or taking a bare failure edge. The store keys its cooldown gate by
+/// the run's host-supplied `context_id`, so one project's exhausted quota
+/// never stops another project's dispatch.
+pub const QUOTA_EXHAUSTED_CODE: &str = "quota_exhausted";
+
+/// The diagnostic a `CancelInDoubt` run carries while a position's
+/// outcome is unknowable: durable enough that a snapshot persisted
+/// before `cancel_requested` existed is read as cancellation-requested
+/// from it, and narrow enough that an ordinary doubt code never
+/// collides with it.
+pub const CANCELLATION_OUTCOME_UNKNOWN: &str = "cancellation_outcome_unknown";
+
 fn validate_failure_code(code: &str) -> Result<()> {
     ensure!(
         !code.is_empty()
@@ -2666,21 +2893,30 @@ pub fn fallback_reason(
             other.id != command.id
                 && other.state_id == command.state_id
                 && other.state_visit == command.state_visit
-                && (matches!(
-                    other.status,
-                    CommandStatus::Pending
-                        | CommandStatus::Claimed
-                        | CommandStatus::Running
-                        | CommandStatus::Retryable
-                        | CommandStatus::CancelRequested
-                        | CommandStatus::InDoubt
-                ) || (other.status == CommandStatus::Failed
-                    && fallback_reason_base(workflow, snapshot, other).is_none()))
+                && (command_outcome_live(other.status)
+                    || (other.status == CommandStatus::Failed
+                        && fallback_reason_base(workflow, snapshot, other).is_none()))
         })
     {
         return None;
     }
     Some(reason)
+}
+
+/// The statuses whose outcome is still pending or uncertain: the single
+/// set every "is anything still live" question counts on, so a workset
+/// roll-up, a fallback check and a run finaliser can never disagree on
+/// what a live position is.
+fn command_outcome_live(status: CommandStatus) -> bool {
+    matches!(
+        status,
+        CommandStatus::Pending
+            | CommandStatus::Claimed
+            | CommandStatus::Running
+            | CommandStatus::Retryable
+            | CommandStatus::CancelRequested
+            | CommandStatus::InDoubt
+    )
 }
 
 fn fallback_reason_base(
@@ -2702,7 +2938,7 @@ fn fallback_reason_base(
         .find(|slot| slot.id == slot_id)?;
     let reason = match (command.failure_class?, command.failure_code.as_deref()) {
         (FailureClass::Transient, _) => "transient-exhausted",
-        (FailureClass::Permanent, Some("quota_exhausted")) if slot.fallback.on_quota => "quota",
+        (FailureClass::Permanent, Some(QUOTA_EXHAUSTED_CODE)) if slot.fallback.on_quota => "quota",
         _ => return None,
     };
     let count = snapshot
@@ -3450,7 +3686,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_list_exhaustion_keeps_the_failed_run() {
+    fn fallback_list_exhaustion_keeps_the_run_quota_blocked() {
         let workflow = actor_loop();
         let mut empty = RunSnapshot::empty("run-1", "revision", "semantics");
         empty.slot_candidate_counts.insert("worker".into(), 1);
@@ -3463,11 +3699,15 @@ mod tests {
                 command_id: command.id.clone(),
                 attempt_token: command.attempt_token.clone(),
                 class: FailureClass::Permanent,
-                code: "quota_exhausted".into(),
+                code: QUOTA_EXHAUSTED_CODE.into(),
             },
         )
         .unwrap();
-        assert_eq!(failed.snapshot.status, StrategyRunStatus::Failed);
+        assert_eq!(failed.snapshot.status, StrategyRunStatus::Blocked);
+        assert_eq!(
+            failed.snapshot.diagnostic_code.as_deref(),
+            Some(QUOTA_EXHAUSTED_CODE)
+        );
         assert!(
             reduce(
                 &workflow,
@@ -3483,6 +3723,87 @@ mod tests {
                 },
             )
             .is_err()
+        );
+    }
+
+    /// The acceptance boundary for quota handling: a transient failure stays
+    /// on the retry-ready path (`Retryable`, and a retry is admitted), while an
+    /// unabsorbed quota exhaustion takes the suspension path (`Blocked`) and no
+    /// retry is admitted. The declared failure edge must not be taken in the
+    /// quota case: the graph cannot know that the provider quota recovered.
+    #[test]
+    fn quota_exhaustion_blocks_while_a_transient_failure_stays_ready_to_retry() {
+        let workflow = actor_loop();
+
+        let mut empty = RunSnapshot::empty("run-1", "revision", "semantics");
+        empty.slot_candidate_counts.insert("worker".into(), 1);
+        let started = reduce(&workflow, &empty, ReducerEvent::Start { input: json!({}) }).unwrap();
+        let command = started.emitted_commands[0].clone();
+        let transient = reduce(
+            &workflow,
+            &started.snapshot,
+            ReducerEvent::CommandFailed {
+                command_id: command.id.clone(),
+                attempt_token: command.attempt_token.clone(),
+                class: FailureClass::Transient,
+                code: "effect_temporarily_unavailable".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(transient.snapshot.status, StrategyRunStatus::Retryable);
+        assert_eq!(
+            transient.snapshot.commands[&command.id].status,
+            CommandStatus::Retryable
+        );
+        let retried = reduce(
+            &workflow,
+            &transient.snapshot,
+            ReducerEvent::RetryRequested {
+                command_id: command.id.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(retried.snapshot.status, StrategyRunStatus::Running);
+        assert_eq!(retried.emitted_commands[0].attempt, 2);
+
+        let mut empty = RunSnapshot::empty("run-2", "revision", "semantics");
+        empty.slot_candidate_counts.insert("worker".into(), 1);
+        let started = reduce(&workflow, &empty, ReducerEvent::Start { input: json!({}) }).unwrap();
+        let command = started.emitted_commands[0].clone();
+        let quota = reduce(
+            &workflow,
+            &started.snapshot,
+            ReducerEvent::CommandFailed {
+                command_id: command.id.clone(),
+                attempt_token: command.attempt_token.clone(),
+                class: FailureClass::Permanent,
+                code: QUOTA_EXHAUSTED_CODE.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(quota.snapshot.status, StrategyRunStatus::Blocked);
+        assert_eq!(
+            quota.snapshot.diagnostic_code.as_deref(),
+            Some(QUOTA_EXHAUSTED_CODE)
+        );
+        assert_eq!(
+            quota.snapshot.commands[&command.id].status,
+            CommandStatus::Failed
+        );
+        assert!(
+            !quota.snapshot.state_visits.contains_key("fail"),
+            "quota suspension must not take the graph's generic failure edge"
+        );
+        assert!(
+            reduce(
+                &workflow,
+                &quota.snapshot,
+                ReducerEvent::RetryRequested {
+                    command_id: command.id
+                },
+            )
+            .is_err(),
+            "a suspended quota position is not retry-ready"
         );
     }
 
@@ -3796,6 +4117,422 @@ mod tests {
         value.as_object_mut().unwrap().remove("pendingCallbacks");
         let restored: RunSnapshot = serde_json::from_value(value).unwrap();
         assert!(restored.pending_callbacks.is_empty());
+    }
+
+    /// Two actor branches entered together through one fork, so a run can
+    /// hold two in-flight commands — the shape a partially resolved
+    /// cancellation leaves behind.
+    fn fork() -> CompiledWorkflow {
+        let actor = |id: &str| GraphState {
+            id: id.into(),
+            kind: GraphStateKind::Actor,
+            label: id.into(),
+            instruction: String::new(),
+            binding: Some("worker".into()),
+            runtime: None,
+            entry: None,
+            workset: None,
+            retry: RetryPolicy::default(),
+        };
+        let edge = |id: &str, from: &str, to: &str, event: TransitionEvent| Transition {
+            id: id.into(),
+            from: from.into(),
+            to: to.into(),
+            event,
+            mode: TransitionMode::Flow,
+            guard: None,
+        };
+        compile_workflow(WorkflowDefinition {
+            schema: crate::GENERIC_WORKFLOW_SCHEMA.into(),
+            metadata: WorkflowMetadata {
+                id: "fork".into(),
+                name: "Fork".into(),
+                version: "1".into(),
+                description: String::new(),
+            },
+            limits: WorkflowLimits::default(),
+            actor_slots: vec![ActorSlot::required_actor("worker", "Worker")],
+            runtimes: vec![],
+            worksets: vec![],
+            initial: "fork".into(),
+            states: vec![
+                state("fork", GraphStateKind::Fork),
+                actor("a"),
+                actor("b"),
+                state("join", GraphStateKind::Join),
+                state("done", GraphStateKind::Succeed),
+            ],
+            transitions: vec![
+                edge("fa", "fork", "a", TransitionEvent::Complete),
+                edge("fb", "fork", "b", TransitionEvent::Complete),
+                edge("as", "a", "join", TransitionEvent::Success),
+                edge("af", "a", "join", TransitionEvent::Failure),
+                edge("bs", "b", "join", TransitionEvent::Success),
+                edge("bf", "b", "join", TransitionEvent::Failure),
+                edge("jd", "join", "done", TransitionEvent::Complete),
+            ],
+        })
+        .unwrap()
+    }
+
+    fn fence(
+        workflow: &CompiledWorkflow,
+        snapshot: &RunSnapshot,
+        command: &RunCommand,
+    ) -> RunSnapshot {
+        reduce(
+            workflow,
+            snapshot,
+            ReducerEvent::CommandStarted {
+                command_id: command.id.clone(),
+                attempt_token: command.attempt_token.clone(),
+            },
+        )
+        .unwrap()
+        .snapshot
+    }
+
+    /// A settlement on one in-doubt position never finalises the run while
+    /// a sibling position is still live: the run leaves `CancelInDoubt`
+    /// only when every position has resolved.
+    #[test]
+    fn an_in_doubt_settlement_waits_for_every_live_position() {
+        let workflow = fork();
+        let started = reduce(
+            &workflow,
+            &RunSnapshot::empty("run", "revision", "semantics"),
+            ReducerEvent::Start { input: json!({}) },
+        )
+        .unwrap();
+        let first = started.emitted_commands[0].clone();
+        let second = started.emitted_commands[1].clone();
+        let mut snapshot = started.snapshot;
+        for command in [&first, &second] {
+            snapshot = fence(&workflow, &snapshot, command);
+        }
+        let cancelled = reduce(&workflow, &snapshot, ReducerEvent::CancelRequested).unwrap();
+        assert_eq!(
+            cancelled.snapshot.status,
+            StrategyRunStatus::CancelRequested
+        );
+        let doubted = reduce(
+            &workflow,
+            &cancelled.snapshot,
+            ReducerEvent::CancellationUnknown {
+                command_id: first.id.clone(),
+                attempt_token: first.attempt_token.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(doubted.snapshot.status, StrategyRunStatus::CancelInDoubt);
+
+        // The verified outcome settles the in-doubt position, but the
+        // sibling is still awaiting its cancel answer: no terminal status
+        // may be written while it is live.
+        let settled = reduce(
+            &workflow,
+            &doubted.snapshot,
+            ReducerEvent::CommandFailed {
+                command_id: first.id.clone(),
+                attempt_token: first.attempt_token.clone(),
+                class: FailureClass::Permanent,
+                code: "verified_misfire".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            settled.snapshot.commands[&first.id].status,
+            CommandStatus::Failed
+        );
+        assert_eq!(
+            settled.snapshot.commands[&second.id].status,
+            CommandStatus::CancelRequested
+        );
+        assert_eq!(
+            settled.snapshot.status,
+            StrategyRunStatus::CancelInDoubt,
+            "a terminal status may never land while a sibling position is live"
+        );
+        assert!(settled.emitted_commands.is_empty());
+
+        let resolved = reduce(
+            &workflow,
+            &settled.snapshot,
+            ReducerEvent::CancellationAcknowledged {
+                command_id: second.id.clone(),
+                attempt_token: second.attempt_token.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.snapshot.commands[&second.id].status,
+            CommandStatus::Cancelled
+        );
+        assert_eq!(resolved.snapshot.status, StrategyRunStatus::Cancelled);
+        assert_eq!(resolved.snapshot.diagnostic_code, None);
+        assert!(resolved.emitted_commands.is_empty());
+    }
+
+    /// A verified failure on an in-doubt position of a run nobody
+    /// cancelled takes the declared failure edge exactly like a
+    /// first-hand report: the doubt only delayed the routing.
+    #[test]
+    fn a_settled_in_doubt_failure_takes_the_declared_failure_edge() {
+        let workflow = actor_loop();
+        let started = reduce(
+            &workflow,
+            &RunSnapshot::empty("run", "revision", "semantics"),
+            ReducerEvent::Start { input: json!({}) },
+        )
+        .unwrap();
+        let command = started.emitted_commands[0].clone();
+        let running = fence(&workflow, &started.snapshot, &command);
+        let doubted = reduce(
+            &workflow,
+            &running,
+            ReducerEvent::CommandFailed {
+                command_id: command.id.clone(),
+                attempt_token: command.attempt_token.clone(),
+                class: FailureClass::InDoubt,
+                code: "effect_outcome_unknown".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(doubted.snapshot.status, StrategyRunStatus::CancelInDoubt);
+
+        let settled = reduce(
+            &workflow,
+            &doubted.snapshot,
+            ReducerEvent::CommandFailed {
+                command_id: command.id.clone(),
+                attempt_token: command.attempt_token.clone(),
+                class: FailureClass::Permanent,
+                code: "verified_misfire".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            settled.snapshot.commands[&command.id].status,
+            CommandStatus::Failed
+        );
+        assert_eq!(settled.snapshot.status, StrategyRunStatus::Failed);
+        assert_eq!(
+            settled.snapshot.state_visits.get("fail"),
+            Some(&1),
+            "the settled failure enters the declared failure target"
+        );
+        assert!(settled.emitted_commands.is_empty());
+    }
+
+    /// A verified success on an in-doubt position of a run nobody
+    /// cancelled resumes the graph like a first-hand report.
+    #[test]
+    fn a_settled_in_doubt_success_resumes_the_graph() {
+        let workflow = actor_loop();
+        let started = reduce(
+            &workflow,
+            &RunSnapshot::empty("run", "revision", "semantics"),
+            ReducerEvent::Start { input: json!({}) },
+        )
+        .unwrap();
+        let command = started.emitted_commands[0].clone();
+        let running = fence(&workflow, &started.snapshot, &command);
+        let doubted = reduce(
+            &workflow,
+            &running,
+            ReducerEvent::CommandFailed {
+                command_id: command.id.clone(),
+                attempt_token: command.attempt_token.clone(),
+                class: FailureClass::InDoubt,
+                code: "effect_outcome_unknown".into(),
+            },
+        )
+        .unwrap();
+        let settled = reduce(
+            &workflow,
+            &doubted.snapshot,
+            ReducerEvent::CommandSucceeded {
+                command_id: command.id.clone(),
+                attempt_token: command.attempt_token.clone(),
+                output: json!({"again": false}),
+            },
+        )
+        .unwrap();
+        assert_eq!(settled.snapshot.status, StrategyRunStatus::Completed);
+        assert!(
+            settled.snapshot.commands[&command.id]
+                .failure_class
+                .is_none(),
+            "the settled position carries no stale doubt record"
+        );
+    }
+
+    /// A cancelling run keeps the verified outcome's declared shared
+    /// writes — the effect paid for is not lost — while the graph itself
+    /// is never resumed.
+    #[test]
+    fn a_cancel_path_settlement_keeps_the_paid_shared_writes() {
+        let workflow = actor_loop();
+        let started = reduce(
+            &workflow,
+            &RunSnapshot::empty("run", "revision", "semantics"),
+            ReducerEvent::Start { input: json!({}) },
+        )
+        .unwrap();
+        let command = started.emitted_commands[0].clone();
+        let running = fence(&workflow, &started.snapshot, &command);
+        let cancelled = reduce(&workflow, &running, ReducerEvent::CancelRequested).unwrap();
+        let doubted = reduce(
+            &workflow,
+            &cancelled.snapshot,
+            ReducerEvent::CancellationUnknown {
+                command_id: command.id.clone(),
+                attempt_token: command.attempt_token.clone(),
+            },
+        )
+        .unwrap();
+        let settled = reduce(
+            &workflow,
+            &doubted.snapshot,
+            ReducerEvent::CommandSucceeded {
+                command_id: command.id.clone(),
+                attempt_token: command.attempt_token.clone(),
+                output: json!({"context": {"note": "paid"}, "again": true}),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            settled.snapshot.commands[&command.id].status,
+            CommandStatus::Succeeded
+        );
+        assert_eq!(settled.snapshot.status, StrategyRunStatus::Cancelled);
+        assert_eq!(
+            settled.snapshot.shared["context"].keys["note"].value,
+            json!("paid"),
+            "the effect's declared write lands even though the graph never resumes"
+        );
+        assert!(settled.emitted_commands.is_empty());
+        assert!(
+            !settled.snapshot.state_visits.contains_key("done"),
+            "the graph never resumes: no successor visit is recorded"
+        );
+    }
+
+    /// A snapshot persisted before `cancelRequested` existed carries no
+    /// flag; its `CancelInDoubt` status and cancellation diagnostic are
+    /// read as the same fact, so settling the position can never resume
+    /// a graph the cancellation already abandoned.
+    #[test]
+    fn a_legacy_snapshot_settles_cancel_doubt_without_resuming() {
+        let workflow = actor_loop();
+        let started = reduce(
+            &workflow,
+            &RunSnapshot::empty("run", "revision", "semantics"),
+            ReducerEvent::Start { input: json!({}) },
+        )
+        .unwrap();
+        let command = started.emitted_commands[0].clone();
+        let running = fence(&workflow, &started.snapshot, &command);
+        let cancelled = reduce(&workflow, &running, ReducerEvent::CancelRequested).unwrap();
+        let doubted = reduce(
+            &workflow,
+            &cancelled.snapshot,
+            ReducerEvent::CancellationUnknown {
+                command_id: command.id.clone(),
+                attempt_token: command.attempt_token.clone(),
+            },
+        )
+        .unwrap();
+        let mut legacy: Value = serde_json::to_value(&doubted.snapshot).unwrap();
+        legacy.as_object_mut().unwrap().remove("cancelRequested");
+        let restored: RunSnapshot = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.cancel_requested, None);
+        assert!(restored.cancellation_requested());
+
+        // `again: true` would loop `work` on a fresh outcome: under the
+        // legacy snapshot the settled position must finalise `Cancelled`
+        // and emit nothing instead.
+        let settled = reduce(
+            &workflow,
+            &restored,
+            ReducerEvent::CommandSucceeded {
+                command_id: command.id.clone(),
+                attempt_token: command.attempt_token.clone(),
+                output: json!({"again": true}),
+            },
+        )
+        .unwrap();
+        assert_eq!(settled.snapshot.status, StrategyRunStatus::Cancelled);
+        assert!(
+            settled.emitted_commands.is_empty(),
+            "an in-doubt settlement never resumes a cancelled graph"
+        );
+
+        // A verified failure rewrites the doubt diagnostic before the
+        // outcome routes: the cancellation fact the reducer sealed on the
+        // way in still answers, so the failure is recorded without
+        // resuming either.
+        let failed = reduce(
+            &workflow,
+            &restored,
+            ReducerEvent::CommandFailed {
+                command_id: command.id.clone(),
+                attempt_token: command.attempt_token.clone(),
+                class: FailureClass::Permanent,
+                code: "verified_misfire".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(failed.snapshot.status, StrategyRunStatus::Cancelled);
+        assert!(failed.emitted_commands.is_empty());
+    }
+
+    /// Settling a position out of doubt drops its failure fields, so a
+    /// replayed acknowledgement meets the idempotent fast path rather
+    /// than conflicting on the stale record.
+    #[test]
+    fn a_replayed_acknowledgement_stays_idempotent_after_settling_doubt() {
+        let workflow = actor_loop();
+        let started = reduce(
+            &workflow,
+            &RunSnapshot::empty("run", "revision", "semantics"),
+            ReducerEvent::Start { input: json!({}) },
+        )
+        .unwrap();
+        let command = started.emitted_commands[0].clone();
+        let running = fence(&workflow, &started.snapshot, &command);
+        // The doubt arrived as a failure report, so the position carries
+        // failure fields the settlement must drop.
+        let doubted = reduce(
+            &workflow,
+            &running,
+            ReducerEvent::CommandFailed {
+                command_id: command.id.clone(),
+                attempt_token: command.attempt_token.clone(),
+                class: FailureClass::InDoubt,
+                code: "effect_outcome_unknown".into(),
+            },
+        )
+        .unwrap();
+        let acknowledged = ReducerEvent::CancellationAcknowledged {
+            command_id: command.id.clone(),
+            attempt_token: command.attempt_token.clone(),
+        };
+        let settled = reduce(&workflow, &doubted.snapshot, acknowledged.clone()).unwrap();
+        assert_eq!(
+            settled.snapshot.commands[&command.id].status,
+            CommandStatus::Cancelled
+        );
+        assert_eq!(
+            settled.snapshot.commands[&command.id].failure_class, None,
+            "a position settled out of doubt carries no failure fields"
+        );
+        // The doubt alone was holding the run: with no cancel requested
+        // and nothing left to drive, the run reports `Failed`.
+        assert_eq!(settled.snapshot.status, StrategyRunStatus::Failed);
+        let replay = reduce(&workflow, &settled.snapshot, acknowledged).unwrap();
+        assert!(!replay.applied);
+        assert_eq!(replay.snapshot, settled.snapshot);
     }
 
     #[test]

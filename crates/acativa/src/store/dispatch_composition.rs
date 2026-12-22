@@ -131,9 +131,17 @@ struct Fixture {
 
 impl Fixture {
     fn open(revision: &'static str, idempotency_key: &str) -> Self {
+        Self::open_workflow(revision, idempotency_key, workflow())
+    }
+
+    fn open_workflow(
+        revision: &'static str,
+        idempotency_key: &str,
+        definition: WorkflowDefinition,
+    ) -> Self {
         let store = StrategyStore::open_in_memory().expect("an in-memory strategy store");
         store
-            .register_definition(revision, revision, &workflow(), 1, 1)
+            .register_definition(revision, revision, &definition, 1, 1)
             .expect("the definition registers");
         store
             .update_binding(revision, "worker", "agent:test", "", "", None)
@@ -596,4 +604,175 @@ fn a_stop_refuses_new_dispatch_and_leaves_the_in_flight_attempt_unresolved() {
     assert_eq!(after.status, StrategyRunStatus::CancelRequested);
     assert!(after.commands[&claimed.id].output_digest.is_none());
     assert!(after.commands[&claimed.id].failure_code.is_none());
+}
+
+#[test]
+fn expired_unstarted_claims_spend_effect_attempts() {
+    // With a single-attempt budget the first expired claim already exhausts
+    // it: the store cannot prove the claim's effect never ran, so the reclaim
+    // settles the attempt as a transient failure instead of reissuing it
+    // under the same identity.
+    let mut definition = workflow();
+    definition.limits.max_attempts = 1;
+    definition
+        .states
+        .iter_mut()
+        .find(|state| state.id == "work")
+        .unwrap()
+        .retry
+        .max_attempts = 1;
+    let fixture = Fixture::open_workflow(REVISION_GRANT, "unstarted-recovery", definition);
+    let claimed = fixture.claim("first-owner");
+    fixture.expire_lease(&claimed.id);
+    assert!(
+        fixture
+            .store
+            .recover_next_expired_command(&fixture.run_id)
+            .expect("the recovery transaction commits"),
+        "an expired claim is recovered"
+    );
+    let recovered = fixture.snapshot();
+    assert_eq!(recovered.commands.len(), 1);
+    assert_eq!(
+        recovered.commands[&claimed.id].status,
+        CommandStatus::Failed
+    );
+    assert_eq!(recovered.status, StrategyRunStatus::Failed);
+    assert_eq!(
+        recovered.commands[&claimed.id].failure_code.as_deref(),
+        Some(crate::LEASE_EXPIRED_BEFORE_START_CODE)
+    );
+}
+
+#[test]
+fn repeated_expired_unstarted_claims_exhaust_the_attempt_budget() {
+    let fixture = Fixture::open(REVISION_GRANT, "bounded-reclaim");
+    let claimed = fixture.claim("first-owner");
+    let expired_token = claimed.attempt_token.clone();
+    let original_lineage = fixture.snapshot().attempt_lineage.clone();
+
+    // The fixture allows two attempts, so exactly one reclaim retries the
+    // work: each expiry settles the expiring attempt and issues a new
+    // command under a fresh identity and fencing token.
+    fixture.expire_lease(&claimed.id);
+    assert!(
+        fixture
+            .store
+            .recover_next_expired_command(&fixture.run_id)
+            .unwrap()
+    );
+    let recovered = fixture.snapshot();
+    assert_eq!(
+        recovered.commands[&claimed.id].status,
+        CommandStatus::Cancelled
+    );
+    let pending = recovered
+        .commands
+        .values()
+        .find(|command| command.status == CommandStatus::Pending)
+        .expect("the reclaim emitted the next attempt");
+    assert_ne!(pending.id, claimed.id);
+    assert_eq!(pending.attempt, claimed.attempt + 1);
+    assert_eq!(
+        recovered.attempt_lineage.values().sum::<u8>(),
+        original_lineage.values().sum::<u8>() + 1,
+        "the reclaim charged one effect attempt to the lineage"
+    );
+    let reclaimed = fixture.claim("second-owner");
+    assert_eq!(reclaimed.id, pending.id);
+    assert!(
+        fixture
+            .store
+            .apply_owned_event(
+                &fixture.run_id,
+                "second-owner",
+                ReducerEvent::CommandStarted {
+                    command_id: reclaimed.id.clone(),
+                    attempt_token: expired_token.clone(),
+                },
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("strategy_callback_stale"),
+        "a stale token cannot start the reclaimed attempt"
+    );
+    let claimed = reclaimed;
+
+    // The second expiry exhausts the budget: the loop that used to reclaim
+    // the same attempt forever now fails the run.
+    fixture.expire_lease(&claimed.id);
+    assert!(
+        fixture
+            .store
+            .recover_next_expired_command(&fixture.run_id)
+            .unwrap()
+    );
+    let recovered = fixture.snapshot();
+    assert_eq!(
+        recovered.commands[&claimed.id].status,
+        CommandStatus::Failed
+    );
+    assert_eq!(recovered.status, StrategyRunStatus::Failed);
+    assert!(
+        !recovered
+            .commands
+            .values()
+            .any(|command| command.attempt == 3),
+        "an exhausted budget stops the reclaim cycle"
+    );
+}
+
+#[test]
+fn released_claim_event_keeps_persisted_tokens_consistent() {
+    let fixture = Fixture::open(REVISION_GRANT, "released-claim");
+    let claimed = fixture.claim("first-owner");
+    fixture.expire_lease(&claimed.id);
+    fixture
+        .store
+        .apply_owned_event(
+            &fixture.run_id,
+            "first-owner",
+            ReducerEvent::CommandFailed {
+                command_id: claimed.id.clone(),
+                attempt_token: claimed.attempt_token.clone(),
+                class: FailureClass::Transient,
+                code: crate::LEASE_EXPIRED_BEFORE_START_CODE.into(),
+            },
+        )
+        .expect("the expired claim settles as a transient failure");
+    fixture
+        .store
+        .apply_event(
+            &fixture.run_id,
+            ReducerEvent::RetryRequested {
+                command_id: claimed.id.clone(),
+            },
+        )
+        .expect("the settled attempt retries under a fresh identity");
+    let fresh = fixture.claim("second-owner");
+    assert_ne!(fresh.id, claimed.id);
+    assert_eq!(fresh.attempt, claimed.attempt + 1);
+    assert_ne!(fresh.attempt_token, claimed.attempt_token);
+    fixture
+        .store
+        .apply_owned_event(
+            &fixture.run_id,
+            "second-owner",
+            ReducerEvent::CommandStarted {
+                command_id: fresh.id.clone(),
+                attempt_token: fresh.attempt_token.clone(),
+            },
+        )
+        .expect("the reclaimed attempt starts under its fresh token");
+    fixture
+        .store
+        .authorize_effect(
+            &fixture.run_id,
+            &fresh.id,
+            &fresh.attempt_token,
+            &fixture.authorization_digest,
+            "second-owner",
+            now_ms() + 600_000,
+        )
+        .expect("the fresh token receives the effect permit");
 }

@@ -101,6 +101,8 @@ pub(super) fn apply_private_file_permissions(file: &fs::File, path: &Path) -> Re
     let _ = (file, path);
     #[cfg(not(windows))]
     let _ = path;
+    #[cfg(not(unix))]
+    let _ = file;
     Ok(())
 }
 

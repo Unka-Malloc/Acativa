@@ -179,11 +179,16 @@ pub enum ColumnVariant<'a> {
 /// Compare one required table. A column exception identifies an actual
 /// producer variant, not permission to weaken other columns. Absent optional
 /// tables are handled by the caller, which owns whether startup creates them.
+/// `refinement_indexes` names non-unique indexes an in-place upgrade applies
+/// later: each may be present or absent on either side, but when both sides
+/// carry one it must be the same definition — only constraint-free
+/// performance indexes may ever be named.
 pub fn validate_table(
     source: &Connection,
     reference: &Connection,
     name: &str,
     variant: Option<ColumnVariant<'_>>,
+    refinement_indexes: &[&str],
 ) -> Result<()> {
     let actual_sql =
         table_sql(source, name)?.ok_or_else(|| anyhow::anyhow!("unsupported_state_shape"))?;
@@ -251,8 +256,18 @@ pub fn validate_table(
             "unsupported_state_shape"
         );
     }
+    let mut actual_indexes = definitions(source, name, "index")?;
+    let mut expected_indexes = definitions(reference, name, "index")?;
+    for index in refinement_indexes {
+        if let (Some(actual), Some(expected)) = (
+            actual_indexes.remove(*index),
+            expected_indexes.remove(*index),
+        ) {
+            ensure!(actual == expected, "unsupported_state_shape");
+        }
+    }
     ensure!(
-        definitions(source, name, "index")? == definitions(reference, name, "index")?,
+        actual_indexes == expected_indexes,
         "unsupported_state_shape"
     );
     ensure!(
@@ -284,17 +299,17 @@ mod tests {
         reference.execute_batch(schema).unwrap();
         let source = Connection::open_in_memory().unwrap();
         source.execute_batch(schema).unwrap();
-        validate_table(&source, &reference, "item", None).unwrap();
+        validate_table(&source, &reference, "item", None, &[]).unwrap();
         source.execute_batch("DROP TRIGGER owner_revision; CREATE TRIGGER owner_revision AFTER UPDATE OF value ON item BEGIN DELETE FROM item WHERE id=NEW.id; END;").unwrap();
-        assert!(validate_table(&source, &reference, "item", None).is_err());
+        assert!(validate_table(&source, &reference, "item", None, &[]).is_err());
         source
             .execute_batch("DROP TRIGGER owner_revision;")
             .unwrap();
-        assert!(validate_table(&source, &reference, "item", None).is_err());
+        assert!(validate_table(&source, &reference, "item", None, &[]).is_err());
         source.execute_batch("CREATE TRIGGER owner_revision AFTER UPDATE OF value ON item BEGIN UPDATE item SET revision=revision+1 WHERE id=NEW.id; END;").unwrap();
-        validate_table(&source, &reference, "item", None).unwrap();
+        validate_table(&source, &reference, "item", None, &[]).unwrap();
         source.execute_batch("CREATE TRIGGER foreign_effect BEFORE INSERT ON item BEGIN SELECT RAISE(ABORT, 'blocked'); END;").unwrap();
-        assert!(validate_table(&source, &reference, "item", None).is_err());
+        assert!(validate_table(&source, &reference, "item", None, &[]).is_err());
     }
 
     #[test]
@@ -303,7 +318,7 @@ mod tests {
         reference.execute_batch("CREATE TABLE sample(id TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT 'Keep Case' CHECK(value != 'DROP')); CREATE INDEX sample_value ON sample(value);").unwrap();
         let source = Connection::open_in_memory().unwrap();
         source.execute_batch("create table \"sample\"(value text not null default 'Keep Case' check(value != 'DROP'), /* unchanged */ \"id\" text primary key); create index if not exists sample_value on sample(value);").unwrap();
-        validate_table(&source, &reference, "sample", None).unwrap();
+        validate_table(&source, &reference, "sample", None, &[]).unwrap();
         assert_ne!(
             tokens("'Keep Case'").unwrap(),
             tokens("'keep case'").unwrap()
@@ -321,12 +336,13 @@ mod tests {
                 "CREATE TABLE sample(id TEXT PRIMARY KEY, terminal INTEGER, value TEXT NOT NULL);",
             )
             .unwrap();
-        assert!(validate_table(&source, &reference, "sample", None).is_err());
+        assert!(validate_table(&source, &reference, "sample", None, &[]).is_err());
         validate_table(
             &source,
             &reference,
             "sample",
             Some(ColumnVariant::Nullable("terminal")),
+            &[],
         )
         .unwrap();
         source.execute_batch("DROP TABLE sample; CREATE TABLE sample(id TEXT PRIMARY KEY, terminal INTEGER, value TEXT);").unwrap();
@@ -335,10 +351,47 @@ mod tests {
                 &source,
                 &reference,
                 "sample",
-                Some(ColumnVariant::Nullable("terminal"))
+                Some(ColumnVariant::Nullable("terminal")),
+                &[],
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn refinement_indexes_are_optional_but_never_redefinable() {
+        let reference = Connection::open_in_memory().unwrap();
+        reference
+            .execute_batch(
+                "CREATE TABLE item(id TEXT PRIMARY KEY, value TEXT);
+                 CREATE INDEX item_value ON item(value);
+                 CREATE INDEX item_refined ON item(id, value);",
+            )
+            .unwrap();
+        let source = Connection::open_in_memory().unwrap();
+        source
+            .execute_batch(
+                "CREATE TABLE item(id TEXT PRIMARY KEY, value TEXT);
+                 CREATE INDEX item_value ON item(value);",
+            )
+            .unwrap();
+        // Missing a declared refinement: admitted, the owner adds it later.
+        assert!(validate_table(&source, &reference, "item", None, &[]).is_err());
+        validate_table(&source, &reference, "item", None, &["item_refined"]).unwrap();
+        // Carrying it with the same definition: admitted on both sides.
+        source
+            .execute_batch("CREATE INDEX item_refined ON item(id, value);")
+            .unwrap();
+        validate_table(&source, &reference, "item", None, &["item_refined"]).unwrap();
+        // A different definition under the refinement's name is still
+        // foreign shape, not an upgrade candidate.
+        source
+            .execute_batch("DROP INDEX item_refined; CREATE INDEX item_refined ON item(value);")
+            .unwrap();
+        assert!(validate_table(&source, &reference, "item", None, &["item_refined"]).is_err());
+        // And tolerance never covers indexes that were not declared.
+        source.execute_batch("DROP INDEX item_value").unwrap();
+        assert!(validate_table(&source, &reference, "item", None, &["item_refined"]).is_err());
     }
 
     #[test]
@@ -353,11 +406,11 @@ mod tests {
                 "CREATE TABLE sample(id TEXT PRIMARY KEY); CREATE TABLE canary(value TEXT);",
             )
             .unwrap();
-        validate_table(&source, &reference, "sample", None).unwrap();
+        validate_table(&source, &reference, "sample", None, &[]).unwrap();
         source
             .execute_batch("CREATE TABLE child(id TEXT REFERENCES sample(id) ON DELETE RESTRICT);")
             .unwrap();
-        validate_table(&source, &reference, "sample", None).unwrap();
+        validate_table(&source, &reference, "sample", None, &[]).unwrap();
         source.execute_batch("PRAGMA foreign_keys=ON; INSERT INTO sample VALUES ('kept'); INSERT INTO child VALUES ('kept');").unwrap();
         assert!(
             source
