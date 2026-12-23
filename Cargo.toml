@@ -5,4 +5,4 @@ members = ["crates/acativa", "crates/acativa-sdk", "crates/acativa-wasm"]
 [workspace.package]
 edition = "2024"
 rust-version = "1.95.0"
-license = "AGPL-3.0-or-later"
+license = "Apache-2.0"

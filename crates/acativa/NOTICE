@@ -2,9 +2,8 @@ Acativa Open Source Notice
 
 Copyright (C) Active Contributors.
 
-Acativa is free software licensed under the GNU Affero General Public
-License, version 3 or later. A complete copy of that license is distributed
-with this project as "LICENSE".
+Acativa is licensed under the Apache License, Version 2.0. A complete copy of
+that license is distributed with this project as "LICENSE".
 
 Acativa contains third-party open-source software declared in its Cargo
 manifests; the licenses and attribution notices of those dependencies are

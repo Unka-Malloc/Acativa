@@ -50,4 +50,4 @@ database ownership and restart behavior. In the repository, run
 
 ## License
 
-AGPL-3.0-or-later. See `LICENSE` and `NOTICE` in the repository root.
+Apache-2.0. See `LICENSE` and `NOTICE` in the repository root.
